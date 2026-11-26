@@ -1,0 +1,18 @@
+.pub-cache/
+*.log
+**/.env
+**/.env.*
+!**/.env.example
+**/__pycache__/
+**/.dart_tool/
+**/build/
+.tool-state/
+**/PREVIEW_ACCESS.local.md
+
+.tools/
+.tool-appdata/
+
+# Local report work and delivery bundles
+/.srs-work/
+/.*-delivery/
+/Eventify-Authorization.zip
