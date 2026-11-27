@@ -179,6 +179,12 @@ class _EventifyHomeState extends State<EventifyHome> {
       else if (['reserve', 'claim-waitlist'].contains(command)) { history.add(place); place = Place('booking', result['booking_id']); }
       else if (command == 'cancel-unpaid') { history.clear(); place = const Place('bookings'); }
       else if (command == 'save-event') { place = Place('manage', result['event_id']); }
+      if (command == 'confirm-booking' && result['payment_status'] == 'SUCCESS') {
+        place = Place('booking', action['id']);
+        document = null;
+        await load();
+        return;
+      }
       message('Saved.');
       await load(quiet: place.name == 'booking');
     } catch (e) {
@@ -356,6 +362,41 @@ class _SchemaFormState extends State<SchemaForm> {
     final conditions = field['visible_when'] as Map<String, dynamic>?;
     return conditions == null || conditions.entries.every((entry) => values[entry.key] == entry.value);
   }
+
+  void chooseOption(String key, String? value) {
+    setState(() {
+      values[key] = value;
+      for (final field in fields) {
+        if (field['local_only'] == true && !isVisible(field)) {
+          final hidden = field['key'].toString();
+          values[hidden] = null;
+          controllers[hidden]!.clear();
+        }
+      }
+    });
+    updateSchedule(key);
+  }
+
+  String? validatePaymentField(dynamic type, String value) {
+    switch (type) {
+      case 'upi_id':
+        if (!RegExp(r'^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9]+$').hasMatch(value)) {
+          return 'Enter a UPI ID such as name@upi.';
+        }
+      case 'card_number':
+        if (!RegExp(r'^\d{13,19}$').hasMatch(value.replaceAll(' ', ''))) {
+          return 'Enter a card number with 13 to 19 digits.';
+        }
+      case 'card_expiry':
+        final parts = RegExp(r'^(0[1-9]|1[0-2])/(\d{2})$').firstMatch(value);
+        if (parts == null) return 'Enter the expiry date as MM/YY.';
+        final expiry = DateTime(2000 + int.parse(parts[2]!), int.parse(parts[1]!) + 1);
+        if (!expiry.isAfter(DateTime.now())) return 'Enter an expiry date that has not passed.';
+      case 'card_cvv':
+        if (!RegExp(r'^\d{3,4}$').hasMatch(value)) return 'Enter a 3- or 4-digit CVV.';
+    }
+    return null;
+  }
   @override
   void initState() {
     super.initState();
@@ -423,13 +464,20 @@ class _SchemaFormState extends State<SchemaForm> {
     final options = List<Map<String, dynamic>>.from(field['options'] ?? []);
     if (type == 'bool') return CheckboxListTile(contentPadding: EdgeInsets.zero, title: Text(label), value: values[key] == true, onChanged: widget.enabled ? (v) => setState(() => values[key] = v ?? false) : null);
     if (type == 'multi') return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(label), for (final option in options) CheckboxListTile(title: Text(option['label'].toString()), value: (values[key] as List).contains(option['value'].toString()), onChanged: widget.enabled ? (selected) { setState(() { final list = List<String>.from(values[key]); selected == true ? list.add(option['value'].toString()) : list.remove(option['value'].toString()); values[key] = list; }); } : null)]);
-    if (type == 'choice') return DropdownButtonFormField<String>(isExpanded: true, initialValue: options.any((o) => o['value'].toString() == values[key]) ? values[key] as String? : null, decoration: InputDecoration(labelText: label), items: [if (field['required'] != true) const DropdownMenuItem(value: '', child: Text('None')), for (final o in options) DropdownMenuItem(value: o['value'].toString(), child: Text(o['label'].toString(), overflow: TextOverflow.ellipsis))], onChanged: widget.enabled ? (v) { setState(() => values[key] = v); updateSchedule(key); } : null, validator: (v) => field['required'] == true && (v == null || v.isEmpty) ? 'Select an option.' : null);
+    if (type == 'choice') return DropdownButtonFormField<String>(isExpanded: true, initialValue: options.any((o) => o['value'].toString() == values[key]) ? values[key] as String? : null, decoration: InputDecoration(labelText: label), items: [if (field['required'] != true) const DropdownMenuItem(value: '', child: Text('None')), for (final o in options) DropdownMenuItem(value: o['value'].toString(), enabled: o['enabled'] != false, child: Text(o['label'].toString(), overflow: TextOverflow.ellipsis))], onChanged: widget.enabled ? (v) => chooseOption(key, v) : null, validator: (v) => field['required'] == true && (v == null || v.isEmpty) ? 'Select an option.' : null);
     final dateType = ['birthdate', 'datetime', 'readonly'].contains(type);
     return TextFormField(controller: controllers[key], enabled: widget.enabled, readOnly: dateType,
-      obscureText: type == 'password', maxLines: type == 'multiline' ? 4 : 1,
-      keyboardType: type == 'number' ? const TextInputType.numberWithOptions(decimal: true) : type == 'email' ? TextInputType.emailAddress : TextInputType.text,
+      obscureText: type == 'password' || type == 'card_cvv', maxLines: type == 'multiline' ? 4 : 1,
+      autocorrect: field['local_only'] != true, enableSuggestions: field['local_only'] != true,
+      keyboardType: switch (type) {
+        'number' => const TextInputType.numberWithOptions(decimal: true),
+        'card_number' || 'card_cvv' => TextInputType.number,
+        'email' || 'upi_id' => TextInputType.emailAddress,
+        _ => TextInputType.text,
+      },
       decoration: InputDecoration(
         labelText: label,
+        hintText: field['hint']?.toString(),
         suffixIcon: type == 'scan'
             ? IconButton(
                 tooltip: 'Scan ticket',
@@ -463,7 +511,7 @@ class _SchemaFormState extends State<SchemaForm> {
         if (type == 'number' && value.isNotEmpty && num.tryParse(value) == null) {
           return 'Enter a number.';
         }
-        return null;
+        return value.isEmpty ? null : validatePaymentField(type, value);
       },
     );
   }
@@ -484,7 +532,7 @@ class _SchemaFormState extends State<SchemaForm> {
         onPressed: !widget.enabled ? null : () async {
           if (formKey.currentState!.validate()) {
             await widget.onSubmit({
-              for (final field in fields.where(isVisible))
+              for (final field in fields.where((field) => isVisible(field) && field['local_only'] != true))
                 field['key'].toString(): values[field['key']],
             });
           }
@@ -542,95 +590,8 @@ class _AccountPageState extends State<AccountPage> {
         } catch (e) { if (mounted) setState(() => error = e.toString()); }
         finally { if (mounted) setState(() => busy = false); }
       }),
-      if (mode != 'Create account')
-        Align(
-          alignment: AlignmentDirectional.centerStart,
-          child: TextButton(
-            onPressed: busy ? null : () => Navigator.push<void>(
-              context, MaterialPageRoute(builder: (_) => PasswordResetPage(api: widget.api)),
-            ),
-            child: const Text('Forgot password?'),
-          ),
-        ),
     ])));
   }
-}
-
-class PasswordResetPage extends StatefulWidget {
-  const PasswordResetPage({super.key, required this.api});
-  final Api api;
-
-  @override
-  State<PasswordResetPage> createState() => _PasswordResetPageState();
-}
-
-class _PasswordResetPageState extends State<PasswordResetPage> {
-  bool codeRequested = false;
-  bool busy = false;
-  String? message;
-
-  Future<void> submit(Map<String, dynamic> values) async {
-    setState(() { busy = true; message = null; });
-    try {
-      if (codeRequested) {
-        await widget.api.post('/auth/reset-password', values);
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Password updated. Sign in with your new password.')),
-        );
-        Navigator.pop(context);
-      } else {
-        final response = await widget.api.post('/auth/forgot-password', values);
-        if (!mounted) return;
-        setState(() {
-          codeRequested = true;
-          message = response['message'].toString();
-        });
-      }
-    } catch (error) {
-      if (mounted) setState(() => message = error.toString());
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Reset password')),
-    body: SafeArea(
-      child: ListView(padding: const EdgeInsets.all(16), children: [
-        if (message != null)
-          Padding(padding: const EdgeInsets.all(8), child: Text(message!)),
-        SchemaForm(
-          key: ValueKey(codeRequested),
-          api: widget.api,
-          enabled: !busy,
-          schema: {
-            'title': codeRequested ? 'Enter your code and new password' : 'Request a reset code',
-            'submit_label': codeRequested ? 'Reset password' : 'Send reset code',
-            'fields': <Map<String, dynamic>>[
-              if (!codeRequested)
-                {'key': 'email', 'label': 'Account email', 'type': 'email', 'required': true},
-              if (codeRequested) ...[
-                {'key': 'code', 'label': 'Code from your email', 'type': 'text', 'required': true},
-                {'key': 'password', 'label': 'New password', 'type': 'password', 'required': true},
-                {'key': 'confirm_password', 'label': 'Confirm password', 'type': 'password', 'required': true},
-              ],
-            ],
-          },
-          onSubmit: submit,
-        ),
-        if (codeRequested)
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: TextButton(
-              onPressed: busy ? null : () => setState(() { codeRequested = false; message = null; }),
-              child: const Text('Use a different email or request another code'),
-            ),
-          ),
-      ]),
-    ),
-  );
 }
 
 class ScanPage extends StatefulWidget {

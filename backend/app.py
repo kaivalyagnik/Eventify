@@ -1,10 +1,9 @@
 import hashlib
-import re
 import secrets
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
-from threading import BoundedSemaphore, Lock, Thread
+from threading import Lock
 import click
 import oracledb
 from flask import Flask, Response, request, send_from_directory, abort
@@ -16,7 +15,6 @@ from store import Store, dump
 from service import Service
 from screens import Screens
 from rules import Problem, require, now, integer, text, date_value, schedule
-from reset_mail import send_reset_code
 
 
 def create_app(test_config=None):
@@ -26,7 +24,6 @@ def create_app(test_config=None):
     if test_config: app.config.update(test_config)
     pool=None
     pool_lock=Lock()
-    reset_mail_slots = BoundedSemaphore(4)
 
     def connection():
         nonlocal pool
@@ -103,12 +100,7 @@ def create_app(test_config=None):
         return response
 
     @app.get('/api/health')
-    def health(): return answer({
-        'status':'running','payments':'test-only','revision':'password-reset-v1',
-        'password_reset_email':bool(app.config.get('RESET_MAIL_SENDER') or (
-            app.config.get('SMTP_HOST') and app.config.get('SMTP_FROM')
-        )),
-    })
+    def health(): return answer({'status':'running','payments':'test-only','revision':'checkout-v1'})
 
     @app.get('/api/ready')
     def ready():
@@ -162,65 +154,9 @@ def create_app(test_config=None):
             db.execute('DELETE FROM AUTH_SESSIONS WHERE token_hash=:t',t=token_hash(request.headers.get('Authorization','')[7:]))
         return answer({'ok':True})
 
-    @app.post('/api/auth/forgot-password')
-    def forgot_password():
-        mail_sender = app.config.get('RESET_MAIL_SENDER')
-        require(mail_sender or (app.config.get('SMTP_HOST') and app.config.get('SMTP_FROM')),
-                'Password reset email is unavailable. Contact the Eventify administrator.',503)
-        email = body().get('email')
-        require(isinstance(email,str) and len(email)<=254 and re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email.strip()),
-                'Enter a valid email.')
-        require(reset_mail_slots.acquire(blocking=False), 'Please try again shortly.',503)
-        sending = False
-        try:
-            email = email.strip().lower()
-            clock = now()
-            code = secrets.token_urlsafe(32)
-            with transaction() as db:
-                user = db.one("SELECT user_id FROM USERS WHERE email=:e AND account_status='ACTIVE'",e=email)
-                if user:
-                    uid = user['user_id']
-                    existing = db.one('SELECT requested_at FROM PASSWORD_RESETS WHERE user_id=:u',u=uid)
-                    if existing and existing['requested_at'] > clock-timedelta(minutes=2):
-                        user = None
-                    else:
-                        db.execute('DELETE FROM PASSWORD_RESETS WHERE user_id=:u',u=uid)
-                        db.execute('INSERT INTO PASSWORD_RESETS (user_id,token_hash,requested_at,expires_at) VALUES (:u,:t,:n,:e)',
-                                   u=uid,t=token_hash(code),n=clock,e=clock+timedelta(minutes=15))
-            if user:
-                def deliver():
-                    try:
-                        (mail_sender or send_reset_code)(app.config,email,code)
-                    except Exception:
-                        app.logger.error('Password reset email delivery failed.')
-                    finally:
-                        reset_mail_slots.release()
-                Thread(target=deliver,daemon=True).start()
-                sending = True
-        finally:
-            if not sending:
-                reset_mail_slots.release()
-        return answer({'message':'If an active account exists for that email, a reset code will be sent.'},202)
-
-    @app.post('/api/auth/reset-password')
-    def reset_password():
-        data = body()
-        code, password = data.get('code'), data.get('password')
-        require(isinstance(code,str) and re.fullmatch(r'[A-Za-z0-9_-]{43}',code.strip()),
-                'Reset code is invalid or expired.')
-        require(isinstance(password,str) and 8<=len(password)<=128,'Password must have 8-128 characters.')
-        require(password==data.get('confirm_password'),'Passwords do not match.')
-        with transaction() as db:
-            reset = db.one("SELECT r.user_id FROM PASSWORD_RESETS r JOIN USERS u ON u.user_id=r.user_id WHERE r.token_hash=:t AND r.expires_at>:n AND u.account_status='ACTIVE'",
-                           t=token_hash(code.strip()),n=now())
-            require(reset,'Reset code is invalid or expired.')
-            change_password(db,reset['user_id'],password)
-        return answer({'ok':True})
-
     def change_password(db, uid, password):
         db.update('USERS',uid,{'password_hash':generate_password_hash(password,method='pbkdf2:sha256:600000'),'updated_at':now()})
         db.execute('DELETE FROM AUTH_SESSIONS WHERE user_id=:u',u=uid)
-        db.execute('DELETE FROM PASSWORD_RESETS WHERE user_id=:u',u=uid)
         db.audit(uid,'PASSWORD_CHANGED','USERS',uid)
 
     @app.get('/api/screens/<name>')
@@ -253,6 +189,8 @@ def create_app(test_config=None):
                 data={k.removeprefix('holder_name_'):{'full_name':v,'email':data.get('holder_email_'+k.removeprefix('holder_name_'))} for k,v in data.items() if k.startswith('holder_name_')}
             if name=='confirm-booking':
                 confirmation={'request_key':data.get('request_key'),'result':'Successful'}
+                if 'payment_method' in data:
+                    confirmation['payment_method'] = data['payment_method']
                 if any(k.startswith('holder_') for k in data):
                     confirmation['holders']={k.removeprefix('holder_name_'):{'full_name':v,'email':data.get('holder_email_'+k.removeprefix('holder_name_'))} for k,v in data.items() if k.startswith('holder_name_')}
                 result=service.test_payment(ident,confirmation)
@@ -299,21 +237,6 @@ def create_app(test_config=None):
             con.commit(); click.echo('Fresh schema created. Do not run init-db against an existing populated schema.')
         finally: con.close()
 
-    @app.cli.command('migrate-password-resets')
-    def migrate_password_resets():
-        con = connection()
-        try:
-            with con.cursor() as cursor:
-                cursor.execute("SELECT COUNT(*) FROM user_tables WHERE table_name='PASSWORD_RESETS'")
-                if cursor.fetchone()[0]:
-                    click.echo('Password reset table already exists.')
-                    return
-                sql = (SQL_FOLDER/'003_password_resets.sql').read_text(encoding='utf-8-sig')
-                cursor.execute(sql.strip().removesuffix(';'))
-            click.echo('Password reset table created.')
-        finally:
-            con.close()
-
     @app.cli.command('create-admin')
     @click.option('--email',prompt=True)
     @click.option('--name',prompt=True)
@@ -327,5 +250,5 @@ def create_app(test_config=None):
     @app.cli.command('tick')
     def tick():
         with transaction() as db: advance(db)
-        click.echo('Expired reservations, waitlist offers and test payment/refund records processed.')
+        click.echo('Expired reservations, waitlist offers, payments and refunds processed.')
     return app

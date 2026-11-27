@@ -398,7 +398,6 @@ class Service:
             reason=text(d.get('reason'),1000)
             self.db.change(self.uid,'USERS',ident,{'account_status':status,'updated_at':now()},'USER_STATUS_CHANGED')
             self.db.execute('DELETE FROM AUTH_SESSIONS WHERE user_id=:u',u=ident)
-            self.db.execute('DELETE FROM PASSWORD_RESETS WHERE user_id=:u',u=ident)
             self.db.audit(self.uid,'USER_STATUS_REASON','USERS',ident,None,{'reason':reason})
         elif name=='remove-discount':
             discount=self.db.get('DISCOUNT_CODES',ident); require(discount,'Offer unavailable.')
@@ -505,6 +504,11 @@ class Service:
             self.db.notice(entry['attendee_id'],event['event_id'],'Waitlist offer available','Claim your reserved tickets before '+until.isoformat()+' UTC.')
     def test_payment(self,bid,d):
         b=self.booking(bid)
+        payment_method = 'Local confirmation'
+        if 'payment_method' in d:
+            method = d['payment_method']
+            require(isinstance(method, str) and method in PAYMENT_METHODS, 'Choose UPI or Debit/Credit Card.')
+            payment_method = PAYMENT_METHODS[method]
         key=text(d.get('request_key'),128)
         existing=self.db.one('SELECT p.* FROM PAYMENTS p JOIN PAYMENT_REQUESTS r ON r.payment_id=p.payment_id WHERE r.request_key=:k',k=key)
         if existing:
@@ -522,7 +526,7 @@ class Service:
         require(not discount or self.discount_scope(discount,event),'Discount belongs to another organizer. Remove it before payment.')
         result=d.get('result','Successful'); require(result in ('Successful','Declined','Awaiting confirmation'),'Select a test result.')
         amount=money(Decimal(str(b['subtotal_amount']))-Decimal(str(b['discount_amount']))+Decimal(str(b['platform_fee']))+Decimal(str(b['tax_amount'])))
-        p=self.db.insert('PAYMENTS',dict(booking_id=bid,payment_reference='TEST-'+secrets.token_hex(12),payment_gateway='TEST_ONLY',gateway_transaction_id='TEST-PENDING-'+secrets.token_hex(16),amount=amount,currency='INR',payment_method='Test payment',payment_status='PROCESSING',initiated_at=now(),completed_at=None,failure_reason=None))
+        p=self.db.insert('PAYMENTS',dict(booking_id=bid,payment_reference='TEST-'+secrets.token_hex(12),payment_gateway='TEST_ONLY',gateway_transaction_id='TEST-PENDING-'+secrets.token_hex(16),amount=amount,currency='INR',payment_method=payment_method,payment_status='PROCESSING',initiated_at=now(),completed_at=None,failure_reason=None))
         self.db.insert('PAYMENT_REQUESTS',dict(payment_id=p['payment_id'],request_key=key,expected_result='FAILED' if result=='Declined' else 'SUCCESS',resolve_at=now()+timedelta(seconds=20 if result=='Awaiting confirmation' else 0)))
         self.db.audit(self.uid,'TEST_PAYMENT_STARTED','PAYMENTS',p['payment_id'],None,p)
         self.settle_payments()
@@ -536,7 +540,7 @@ class Service:
                 if b['booking_status']=='PENDING_PAYMENT': self.release(b,'EXPIRED')
                 continue
             if job['expected_result']=='FAILED':
-                self.db.update('PAYMENTS',p['payment_id'],{'payment_status':'FAILED','completed_at':now(),'failure_reason':'Test payment declined. No money moved.'})
+                self.db.update('PAYMENTS',p['payment_id'],{'payment_status':'FAILED','completed_at':now(),'failure_reason':'Payment declined.'})
                 continue
             discount=self.db.get('DISCOUNT_CODES',b['discount_code_id']) if b['discount_code_id'] else None
             if discount and not self.discount_scope(discount,e):
@@ -551,7 +555,7 @@ class Service:
             claim=self.db.one('SELECT * FROM WAITLIST_CLAIMS WHERE booking_id=:b',b=b['booking_id'])
             if claim: self.db.update('WAITLISTS',claim['waitlist_id'],{'waitlist_status':'FULFILLED','fulfilled_at':now()})
             self.db.audit(None,'TEST_PAYMENT_CONFIRMED','PAYMENTS',p['payment_id'],p,self.db.get('PAYMENTS',p['payment_id']))
-            self.db.notice(b['attendee_id'],b['event_id'],'Booking confirmed','Your tickets are ready. Test payment only; no money moved.')
+            self.db.notice(b['attendee_id'],b['event_id'],'Booking confirmed','Your tickets are ready.')
 
     def settle_refunds(self):
         for refund in self.db.rows("SELECT * FROM REFUNDS WHERE refund_status='PROCESSING' ORDER BY refund_id"):
@@ -569,7 +573,7 @@ class Service:
             b=self.db.get('BOOKINGS',payment['booking_id']); tickets=self.tickets(b['booking_id'])
             status='REFUNDED' if all(t['ticket_status']=='REFUNDED' for t in tickets) else 'PARTIALLY_REFUNDED'
             self.db.update('BOOKINGS',b['booking_id'],{'booking_status':status})
-            self.db.notice(b['attendee_id'],b['event_id'],'Test refund completed','Refund recorded: INR '+str(refund['refund_amount'])+'. No money moved.')
+            self.db.notice(b['attendee_id'],b['event_id'],'Refund completed','Refund recorded: INR '+str(refund['refund_amount'])+'.')
 
     def change_event_status(self,eid,d):
         event=self.event_access(eid)

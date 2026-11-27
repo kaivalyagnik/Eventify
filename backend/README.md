@@ -52,18 +52,6 @@ python -m flask --app app:create_app create-admin
 
 Enter email, name and an 8–128 character password at the prompts. Password input is hidden. Use the separate Admin login in the app. Public registration accepts only attendee or organizer roles; it cannot create an admin. Database and app credentials are separate.
 
-## Enable password reset email
-
-For an existing database, run the additive migration once:
-
-```powershell
-python -m flask --app app:create_app migrate-password-resets
-```
-
-Fresh databases get the table automatically during initialization. Set `SMTP_HOST`, `SMTP_PORT` (defaults to 587), `SMTP_FROM`, and the provider's `SMTP_USER` and `SMTP_PASSWORD` when authentication is required. Configure these values in the backend's local `.env` or process environment, then restart Flask. The SMTP server must support STARTTLS.
-
-Users can request a code from **Forgot password?** on the sign-in screen. Reset codes expire after 15 minutes, are stored as hashes, and can be used once. An account can request a new code every two minutes. Resetting a password signs the user out of all sessions.
-
 ## Run locally in the browser
 
 ```powershell
@@ -149,6 +137,6 @@ The seeding work also corrected Oracle-native JSON decoding and removed DISTINCT
 
 Category cover photos are bundled in backend/media/events and served locally at /media/events/. Event-specific Image URL values take precedence; otherwise a cover is selected by category. Discover, saved events, organizer event lists and event details display covers. Image failures show a Material event icon. Photo sources and license reference are recorded in media/events/SOURCES.md.
 
-The booking-result dropdown was removed. After policy acceptance, Confirm booking uses the existing local confirmation flow with a server-selected successful result. No gateway, card collection or real transfer was added. Simulation disclosures were removed from interface copy at the user's request; existing database/audit records remain intact. Legacy stored messages are cleaned only for display. Internal test actions remain available to automated tests.
+After policy acceptance, checkout accepts UPI or debit/credit card and opens the booking confirmation directly. Payment details are validated in the browser. The API receives the payment method and uses the local confirmation flow without a payment gateway.
 
 The rebuilt app was verified at http://127.0.0.1:5002/ because port 5001 was still returning an older server instance. Run the updated backend with --port 5002 to use that preview address. Existing user/account data is shared because both point to the same Oracle schema.

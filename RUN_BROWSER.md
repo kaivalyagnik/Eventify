@@ -14,7 +14,7 @@ python -m flask --app app:create_app run --host 127.0.0.1 --port 5005 --reload
 
 Open http://127.0.0.1:5005/ and keep the terminal open. The development server reloads Python changes; its interactive debugger is disabled. If the port is occupied, check the existing server's revision or stop its terminal with Ctrl+C before starting another. Browser refresh does not restart an old backend.
 
-http://127.0.0.1:5005/api/health should report revision `password-reset-v1`. If **Send reset code** returns HTTP 405, check this revision and open Eventify on port 5005. The `password_reset_email` field shows whether a reset sender is configured. See [password reset email setup](backend/README.md#enable-password-reset-email) to enable delivery. `/api/ready` should report `ready`. Earlier ports 5000-5004 may serve older code.
+Check http://127.0.0.1:5005/api/health for revision `checkout-v1` and http://127.0.0.1:5005/api/ready for database readiness. Earlier ports 5000-5004 may serve older code.
 
 If an older Flask process is still serving port 5005, stop it in its original terminal. You can also start the updated server on a different port:
 

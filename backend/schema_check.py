@@ -2,7 +2,7 @@ from pathlib import Path
 import re
 
 SQL_FOLDER = Path(__file__).resolve().parents[1] / 'database'
-SQL_FILES = ('001_core.sql', '002_extensions.sql', '003_password_resets.sql')
+SQL_FILES = ('001_core.sql', '002_extensions.sql')
 
 def schema_source():
     return '\n'.join((SQL_FOLDER / name).read_text(encoding='utf-8-sig') for name in SQL_FILES)

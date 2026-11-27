@@ -7,6 +7,7 @@ UTC = timezone.utc
 MAX_MONEY = Decimal('9999999999.99')
 RULES = {'conference': (3, 6, 0), 'music': (1, 2, 0), 'sports': (1, 2, 0), 'seminar': (0, 1, 14), 'workshop': (0, 1, 21)}
 POLICY = 'EVENTIFY-REFUND-1'
+PAYMENT_METHODS = {'upi': 'UPI', 'card': 'Debit/Credit Card'}
 
 class Problem(Exception):
     def __init__(self, message, status=400):

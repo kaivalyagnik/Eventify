@@ -49,36 +49,6 @@ void main() {
     expect(requests.single['organization_name'], 'Example Events');
   });
 
-  testWidgets('Forgot password requests a code and returns to sign-in after reset', (tester) async {
-    final requests = <String>[];
-    final api = Api(client: MockClient((request) async {
-      requests.add(request.url.path);
-      final data = jsonDecode(request.body) as Map<String, dynamic>;
-      if (request.url.path.endsWith('/forgot-password')) {
-        expect(data['email'], 'person@example.com');
-        return http.Response('{"message":"Check your email for a reset code."}', 202);
-      }
-      expect(data['code'], 'email-code');
-      expect(data['password'], 'NewPassword123');
-      expect(data['confirm_password'], 'NewPassword123');
-      return http.Response('{"ok":true}', 200);
-    }));
-    await tester.pumpWidget(MaterialApp(home: AccountPage(api: api)));
-    await tester.tap(find.text('Forgot password?'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.widgetWithText(TextFormField, 'Account email'), 'person@example.com');
-    await tester.tap(find.text('Send reset code'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.widgetWithText(TextFormField, 'Code from your email'), 'email-code');
-    await tester.enterText(find.widgetWithText(TextFormField, 'New password'), 'NewPassword123');
-    await tester.enterText(find.widgetWithText(TextFormField, 'Confirm password'), 'NewPassword123');
-    await tester.tap(find.widgetWithText(FilledButton, 'Reset password'));
-    await tester.pumpAndSettle();
-    expect(requests, ['/api/auth/forgot-password', '/api/auth/reset-password']);
-    expect(find.widgetWithText(FilledButton, 'Sign in'), findsOneWidget);
-    expect(api.token, isNull);
-  });
-
   testWidgets('Guest saving opens login without writing data', (tester) async {
     var writes = 0;
     final api = Api(client: MockClient((request) async {
@@ -93,6 +63,7 @@ void main() {
     await tester.tap(find.text('Save event'));
     await tester.pumpAndSettle();
     expect(find.text('Login / Create an Account'), findsOneWidget);
+    expect(find.text('Forgot password?'), findsNothing);
     expect(writes, 0);
     await tester.tap(find.byTooltip('Back'));
     await tester.pumpAndSettle();

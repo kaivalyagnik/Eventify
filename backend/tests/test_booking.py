@@ -87,8 +87,29 @@ class BookingTests(unittest.TestCase):
         self.connection.commit()
         self.assertEqual(self.db.get('BOOKINGS', bid)['booking_status'], 'EXPIRED')
         self.assertEqual(Service(self.db).available(self.tier['ticket_type_id']), 2)
+        active = self.reserve()
+        cards = self.screen('bookings', active).json['cards']
+        self.assertEqual([card['actions'][0]['id'] for card in cards], [active])
         self.action('confirm-booking', bid, {'request_key': 'expired'}, status=400)
         self.assertEqual(self.db.all('PAYMENTS'), [])
+
+    def test_checkout_records_supported_payment_methods_and_confirms_immediately(self):
+        for method, label in [('upi', 'UPI'), ('card', 'Debit/Credit Card')]:
+            with self.subTest(method=method):
+                bid = self.reserve()
+                self.action('accept-policy', bid, {'agree': True})
+                checkout = self.screen('booking', bid).json['forms'][0]
+                self.assertNotIn('note', checkout)
+                options = next(field for field in checkout['fields'] if field['key'] == 'payment_method')['options']
+                self.assertEqual([option['value'] for option in options], ['upi', 'card', 'netbanking'])
+                self.assertEqual(options[-1]['label'], 'Netbanking')
+                self.assertFalse(options[-1]['enabled'])
+                self.action('confirm-booking', bid, {'request_key': 'netbanking', 'payment_method': 'netbanking'}, status=400)
+                self.assertEqual(Service(self.db).payments(bid), [])
+                self.confirm(bid, key=method, payment_method=method)
+                payment, = Service(self.db).payments(bid)
+                self.assertEqual((payment['payment_method'], payment['payment_status']), (label, 'SUCCESS'))
+                self.assertEqual(self.screen('booking', bid).json['title'], 'Booking confirmed')
 
     def test_admin_can_review_booking_without_access_to_attendee_exports(self):
         bid = self.reserve()

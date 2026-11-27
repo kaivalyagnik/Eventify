@@ -3,7 +3,6 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from queue import Queue
 from unittest.mock import patch
 from datetime import timedelta
 from app import create_app
@@ -41,30 +40,10 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(statements,['SELECT COUNT(*) FROM user_objects'])
 
 class AuthenticationTests(unittest.TestCase):
-    def test_password_reset_is_private_single_use_and_revokes_sessions(self):
-        delivery = Queue()
-        self.app.config['RESET_MAIL_SENDER'] = lambda _, email, code: delivery.put((email,code))
-        request = lambda email: self.client.post('/api/auth/forgot-password',json={'email':email})
-        found, unknown = request(self.payload['email']),request('unknown@example.test')
-        self.assertEqual((found.status_code,unknown.status_code),(202,202))
-        self.assertEqual(found.json,unknown.json)
-        email, code = delivery.get(timeout=2)
-        self.assertEqual(email,self.payload['email'])
-        stored = self.db.one('SELECT * FROM PASSWORD_RESETS WHERE user_id=:u',u=self.uid)
-        self.assertEqual(stored['token_hash'],hashlib.sha256(code.encode()).hexdigest())
-        self.assertEqual(stored['expires_at']-stored['requested_at'],timedelta(minutes=15))
-        self.assertEqual(request(email).status_code,202)
-        self.assertTrue(delivery.empty())
-        reset = lambda: self.client.post('/api/auth/reset-password',json={
-            'code':code, 'password':'NewPassword123', 'confirm_password':'NewPassword123',
-        })
-        with patch('app.now',return_value=stored['expires_at']):
-            self.assertEqual(reset().status_code,400)
-        self.assertEqual(reset().status_code,200)
-        self.assertEqual(reset().status_code,400)
-        self.assertEqual(self.client.get('/api/screens/profile',headers=self.headers).status_code,401)
-        self.assertEqual(self.client.post('/api/auth/login',json=self.payload).status_code,401)
-        self.assertEqual(self.client.post('/api/auth/login',json={**self.payload,'password':'NewPassword123'}).status_code,200)
+    def test_password_reset_routes_are_absent(self):
+        routes = {rule.rule for rule in self.app.url_map.iter_rules()}
+        for path in ('forgot-password', 'reset-password'):
+            self.assertNotIn('/api/auth/' + path, routes)
 
     def setUp(self):
         self.connection=TestConnection()
@@ -88,6 +67,9 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.headers['Cache-Control'],'no-store')
         self.assertNotIn('password_hash',response.get_data(as_text=True))
+        self.assertEqual(response.json['cards'][0], {
+            'title': 'Registered email', 'subtitle': self.payload['email'],
+        })
 
     def test_organizer_signup_explains_missing_or_oversized_organization_name(self):
         payload = {**self.payload, 'email':'new-organizer@example.com', 'role':'Organizer'}

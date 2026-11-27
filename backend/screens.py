@@ -39,7 +39,7 @@ REFUND_REVIEW_POLICY = (
 def display_text(value):
     result=str(value)
     for old,new in [('Test payment only; no money moved.',''),('No real money was charged.',''),('No real money is charged.',''),('No money moved.',''),('Test records only',''),('Test payment','Payment'),('Test refund','Refund'),('Test processing','Processing'),('TEST_ONLY','Local confirmation')]:
-        result=result.replace(old,new)
+        result=re.sub(re.escape(old),new,result,flags=re.IGNORECASE)
     return result.strip()
 
 def fmt(value):
@@ -140,7 +140,7 @@ class Screens:
         else:
             s.auth()
             if name=='bookings':
-                for b in db.rows('SELECT * FROM BOOKINGS WHERE attendee_id=:u ORDER BY booking_datetime DESC',u=uid):
+                for b in db.rows("SELECT * FROM BOOKINGS WHERE attendee_id=:u AND booking_status<>'EXPIRED' ORDER BY booking_datetime DESC",u=uid):
                     if b['booking_status']=='CANCELLED' and not any(p['payment_status']=='SUCCESS' for p in s.payments(b['booking_id'])): continue
                     cards.append(card(db.get('EVENTS',b['event_id'])['event_title'],b['booking_reference']+' · '+b['booking_status'],actions=[nav('View booking','booking',b['booking_id'])]))
             elif name=='booking':
@@ -160,14 +160,30 @@ class Screens:
                         holders=[]
                         for t in s.tickets(ident):
                             h=db.get('TICKET_HOLDERS',t['ticket_id']); holders.extend([f('holder_name_'+str(t['ticket_id']),'Attendee name',value=h['full_name']),f('holder_email_'+str(t['ticket_id']),'Attendee email','email',h['email'])])
-                        forms.append(form('Attendee details','confirm-booking',ident,holders, submit_label='Confirm booking'))
+                        method = f('payment_method', 'Payment method', 'choice',
+                                   options=[*PAYMENT_METHODS.items(), ('netbanking', 'Netbanking')])
+                        method['options'][-1]['enabled'] = False
+                        payment_fields = [
+                            dict(f('upi_id', 'UPI ID', 'upi_id'),
+                                 visible_when={'payment_method': 'upi'}, local_only=True, hint='name@upi'),
+                            dict(f('cardholder_name', 'Name on card'),
+                                 visible_when={'payment_method': 'card'}, local_only=True),
+                            dict(f('card_number', 'Card number', 'card_number'),
+                                 visible_when={'payment_method': 'card'}, local_only=True),
+                            dict(f('card_expiry', 'Expiry date', 'card_expiry'),
+                                 visible_when={'payment_method': 'card'}, local_only=True, hint='MM/YY'),
+                            dict(f('card_cvv', 'CVV', 'card_cvv'),
+                                 visible_when={'payment_method': 'card'}, local_only=True),
+                        ]
+                        forms.append(form('Attendee and payment details', 'confirm-booking', ident,
+                                          holders + [method] + payment_fields, submit_label='Confirm booking'))
                         for d in db.all('DISCOUNT_CODES'):
                             if d['discount_code_id']!=b['discount_code_id'] and s.discount_eligible(d,b): cards.append(card(d['code'],fmt(d['discount_value'])+(' percent off' if d['discount_type']=='PERCENT' else ' INR off'),[['Minimum booking','INR '+str(d['minimum_booking_amount'])],['Expires',fmt(d['valid_until'])]], [act('Apply discount code','apply-discount',ident,{'code':d['code']})]))
                         if b['discount_code_id']:
                             applied=db.get('DISCOUNT_CODES',b['discount_code_id'])
                             cards.append(card('Applied discount: '+applied['code'],'INR '+str(b['discount_amount'])+' off. This amount is reserved until your booking expires.'))
                             actions.append(act('Remove discount','apply-discount',ident,{'code':''}))
-                for p in payments: cards.append(card('Payment '+p['payment_reference'],p['payment_status'],[['Amount','INR '+str(p['amount'])],['Message',p['failure_reason'] or 'Booking confirmation recorded.']]))
+                for p in payments: cards.append(card('Payment '+p['payment_reference'],p['payment_status'],[['Amount','INR '+str(p['amount'])],['Payment method',fmt(p['payment_method'])],['Message',p['failure_reason'] or 'Booking confirmation recorded.']]))
                 tickets=s.tickets(ident)
                 for t in tickets:
                     actions_t=[nav('View ticket','pass',t['ticket_id'])] if owner and t['ticket_status'] in ('VALID','USED') else []
@@ -203,6 +219,7 @@ class Screens:
             elif name=='notifications':
                 for n in db.rows('SELECT * FROM NOTIFICATIONS WHERE user_id=:u ORDER BY created_at DESC',u=uid): cards.append(card(n['title'],n['message'],[['Received',fmt(n['created_at'])],['Status','Read' if n['read_at'] else 'Unread']],[] if n['read_at'] else [act('Mark as read','read-notification',n['notification_id'])]))
             elif name=='profile':
+                cards.append(dict(title='Registered email', subtitle=s.user['email']))
                 a=db.get('ATTENDEES',uid)
                 forms.append(form('Personal information','profile',None,[f('full_name','Full name',value=s.user['full_name']),f('phone_number','Phone','text',s.user['phone_number'],False),f('date_of_birth','Date of birth · at least 18','birthdate',a['date_of_birth'].strftime('%Y-%m-%d') if a['date_of_birth'] else None,False),f('reminders','Event reminders','bool',(a['preferences'] or {}).get('reminders',True))], submit_label='Save changes'))
                 forms.append(form('Change password','password',None,[f('current','Current password','password'),f('password','New password','password')], submit_label='Update password'))

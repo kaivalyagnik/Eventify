@@ -36,7 +36,7 @@ class TestConnection:
         self.raw.execute('PRAGMA foreign_keys=ON')
         self.sequence=1000000
         folder=Path(__file__).resolve().parents[2]/'database'
-        for file in ('001_core.sql','002_extensions.sql','003_password_resets.sql'):
+        for file in ('001_core.sql','002_extensions.sql'):
             source=(folder/file).read_text(encoding='utf-8-sig')
             source=re.sub(r'CREATE SEQUENCE[^;]+;','',source)
             source=re.sub(r'(\w+) IS JSON',r'(\1 IS NULL OR json_valid(\1))',source)

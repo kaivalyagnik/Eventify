@@ -1,8 +1,7 @@
 import os
 from pathlib import Path
 
-KEYS = ('ORACLE_USER', 'ORACLE_PASSWORD', 'ORACLE_DSN',
-        'SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM')
+KEYS = ('ORACLE_USER', 'ORACLE_PASSWORD', 'ORACLE_DSN')
 
 def load_settings(path=None):
     path = Path(path) if path else Path(__file__).with_name('.env')
