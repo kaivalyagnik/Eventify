@@ -13,9 +13,14 @@ class Service:
         self.uid = user['user_id'] if user else None
     def auth(self):
         require(self.user and self.user['account_status']=='ACTIVE', 'Please sign in.', 401)
+    def is_admin(self):
+        return self.uid is not None and bool(self.db.get('ADMINS', self.uid))
+    def attendee_access(self):
+        self.auth()
+        require(not self.is_admin(), 'Use an attendee account to participate in events.', 403)
     def admin(self):
         self.auth()
-        require(self.db.get('ADMINS',self.uid), 'Administrator access required.',403)
+        require(self.is_admin(), 'Administrator access required.',403)
     def event_workspace(self, eid):
         self.auth()
         event = self.db.get('EVENTS', eid)
@@ -42,11 +47,14 @@ class Service:
         return event
 
     def booking(self,bid,admin=False):
-        self.auth()
+        if admin:
+            self.auth()
+        else:
+            self.attendee_access()
         booking = self.db.get('BOOKINGS', bid)
         require(booking, 'Booking unavailable.', 403)
         if booking['attendee_id'] != self.uid:
-            require(admin is True and self.db.get('ADMINS', self.uid), 'Booking unavailable.', 403)
+            require(admin and self.is_admin(), 'Booking unavailable.', 403)
         return booking
     def types(self,eid):
         return self.db.rows('SELECT * FROM TICKET_TYPES WHERE event_id=:e',e=eid)
@@ -115,7 +123,7 @@ class Service:
         self.db.audit(user['user_id'],'ACCOUNT_CREATED','USERS',user['user_id'],None,{'full_name':user['full_name'],'role':role})
         return user
     def reserve(self,d):
-        self.auth()
+        self.attendee_access()
         eid=integer(d.get('event_id'))
         event=self.db.get('EVENTS',eid)
         require(event and event['event_status']=='PUBLISHED','Event unavailable.')
@@ -186,6 +194,15 @@ class Service:
         if self.db.get('BOOKING_TERMS',bid): self.db.update('BOOKING_TERMS',bid,data)
         else: self.db.insert('BOOKING_TERMS',dict(booking_id=bid,**data))
         self.db.audit(self.uid,'POLICY_ACCEPTED','BOOKINGS',bid,None,data)
+    def rescheduled_after_payment(self, booking, payment):
+        return bool(self.db.one(
+            """SELECT audit_log_id FROM AUDIT_LOGS
+               WHERE entity_type='EVENTS' AND entity_id=:event_id
+               AND action_type='EVENT_RESCHEDULED' AND created_at>=:paid_at
+               FETCH FIRST 1 ROW ONLY""",
+            event_id=booking['event_id'], paid_at=payment['completed_at'] or booking['booking_datetime'],
+        ))
+
     def cancel_tickets(self,bid,d):
         b=self.booking(bid)
         ids=d.get('ticket_ids',[])
@@ -194,7 +211,8 @@ class Service:
         event=self.db.get('EVENTS',b['event_id']); requested=now()
         payment=next((p for p in self.payments(bid) if p['payment_status']=='SUCCESS'),None)
         require(payment,'No confirmed payment.')
-        rate=refund_rate(event['start_datetime'],requested)
+        automatic = self.rescheduled_after_payment(b, payment)
+        rate = 100 if automatic else refund_rate(event['start_datetime'], requested)
         reason=text(d.get('reason'),1000)
         owned={t['ticket_id']:t for t in self.tickets(bid)}
         require(ids<=owned.keys(),'Ticket does not belong to this booking.',403)
@@ -204,7 +222,6 @@ class Service:
             holder=self.db.get('TICKET_HOLDERS',tid)
             amount=refund_amount(holder['paid_share'],rate)
             if amount>0:
-                automatic=bool(self.db.get('ADMINS',self.uid))
                 refund=self.db.insert('REFUNDS',dict(payment_id=payment['payment_id'],ticket_id=tid,initiated_by_admin_id=None,
                     refund_reference='RF-'+secrets.token_hex(12),idempotency_key='ticket-'+str(tid),refund_amount=amount,refund_reason=reason,
                     refund_status='PROCESSING' if automatic else 'PENDING',gateway_refund_id=None,attempt_count=0,initiated_at=requested,completed_at=None,failure_reason=None))
@@ -302,7 +319,10 @@ class Service:
     def command(self,name,ident,d):
         self.expire()
         if name=='reserve': return {'booking_id':self.reserve(d)['booking_id']}
-        self.auth()
+        if name in ('wishlist', 'waitlist', 'leave-waitlist', 'claim-waitlist', 'review'):
+            self.attendee_access()
+        else:
+            self.auth()
         if name=='profile':
             before=self.db.get('ATTENDEES',self.uid)
             born=birth_date(d.get('date_of_birth'))

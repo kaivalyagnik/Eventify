@@ -11,6 +11,8 @@ REFUND_POLICY = (
     ('24 hours to less than 3 days before the event', '50%'),
     ('Less than 24 hours before the event', 'No refund'),
     ('Organizer cancels the event', '100% for remaining valid tickets'),
+    ('Attendee cancels a valid ticket after the organizer postpones the event',
+     'Automatic refund of 100% of the ticket amount paid if payment was made before the schedule change'),
 )
 HOSTING_POLICY = (
     ('Event category', 'Minimum lead time', 'Recommended lead time'),
@@ -32,7 +34,6 @@ REFUND_REVIEW_POLICY = (
     ('Item', 'Rule'),
     ('Refund amount', 'Fixed at the time of cancellation.'),
     ('Review decisions', 'Record a reason for every decision.'),
-    ('Your own refund', 'Processed automatically. You cannot approve or reject it.'),
     ('Inconsistent records', 'Escalated for reconciliation.'),
 )
 
@@ -74,8 +75,14 @@ def card(title,subtitle='',rows=None,actions=None,**extra):
 def policy_card(title, table, note=''):
     return card(title, policy_table={'headers':table[0], 'rows':table[1:], 'note':note})
 
-def pairs(record,exclude=()): 
-    return [[k.replace('_',' ').title(),fmt(v)] for k,v in record.items() if k not in exclude and k!='password_hash']
+def field_label(key):
+    return ' '.join('ID' if word == 'id' else word.capitalize() for word in key.split('_'))
+
+def pairs(record, exclude=()):
+    return [[field_label(k), fmt(v)] for k, v in record.items() if k not in exclude and k != 'password_hash']
+
+def labeled_fields(record, *keys):
+    return pairs({key: record[key] for key in keys})
 
 class Screens:
     def __init__(self,service): self.s=service; self.db=service.db
@@ -94,29 +101,30 @@ class Screens:
         if name=='discover':
             result['title']='Discover events'; result['search']=True
             result['cities']=['All India']+[r['city'] for r in db.rows('SELECT DISTINCT city FROM VENUES ORDER BY city')]
-            for e in db.rows("SELECT e.*,v.city,v.venue_name FROM EVENTS e JOIN VENUES v ON v.venue_id=e.venue_id WHERE (e.event_status='PUBLISHED' AND e.end_datetime>:n) OR (e.event_status='POSTPONED' AND e.reviewed_at IS NOT NULL) ORDER BY e.start_datetime",n=now()):
+            for e in db.rows("SELECT e.*,v.city,v.venue_name FROM EVENTS e JOIN VENUES v ON v.venue_id=e.venue_id WHERE e.event_status='PUBLISHED' AND e.end_datetime>:n ORDER BY e.start_datetime",n=now()):
                 if args.get('city') not in (None,'','All India',e['city']): continue
                 if str(args.get('query','')).casefold() not in (e['event_title']+' '+e['description']).casefold(): continue
-                subtitle = 'Postponed · New date pending' if e['event_status']=='POSTPONED' else fmt(e['start_datetime'])
-                cards.append(card(e['event_title'],e['city']+' · '+subtitle,actions=[nav('View event','event',e['event_id'])],image=self.event_image(e)))
+                cards.append(card(e['event_title'],e['city']+' · '+fmt(e['start_datetime']),actions=[nav('View event','event',e['event_id'])],image=self.event_image(e)))
         elif name=='event':
             e=db.get('EVENTS',ident); require(e,'Event unavailable.',404)
+            is_admin = s.is_admin()
             if e['event_status'] not in ('PUBLISHED','ONGOING','COMPLETED','CANCELLED') and not (
                 e['event_status']=='POSTPONED' and e['reviewed_at']
             ):
-                if not (uid and db.get('ADMINS',uid)): s.event_access(ident)
+                if not is_admin: s.event_access(ident)
             v=db.get('VENUES',e['venue_id']); result['title']=e['event_title']
-            cards.append(card('Event details',e['description'],[['Status',e['event_status']],['Starts',fmt(e['start_datetime'])],['Ends',fmt(e['end_datetime'])],['Venue',v['venue_name']],['Address',v['address']+', '+v['city']],['Accessibility',v['accessibility_info'] or 'Contact organizer'],['Booking opens',fmt(e['booking_start_datetime'])],['Booking closes',fmt(e['booking_end_datetime'])]],image=self.event_image(e)))
+            cards.append(card('Event details',e['description'],[['Status',e['event_status']],['Starts',fmt(e['start_datetime'])],['Ends',fmt(e['end_datetime'])],['Venue',v['venue_name']],['Address',v['address']+', '+v['city']],['Accessibility',v['accessibility_info'] or 'Contact organizer'],['Booking opens',fmt(e['booking_start_datetime'])],['Booking closes',fmt(e['booking_end_datetime'])]]+labeled_fields(e,'event_id'),image=self.event_image(e)))
             if e['event_status']=='POSTPONED':
                 cards[0]['rows'] = [row for row in cards[0]['rows'] if row[0] not in ('Starts','Ends','Booking opens','Booking closes')]
                 cards[0]['rows'].insert(1,['Schedule','New date pending'])
             cards.append(policy_card('Cancellation and refund policy',REFUND_POLICY,
                                      'Refunds are based on the amount paid per ticket after discounts.'))
-            saved = uid is not None and db.one(
-                'SELECT wishlist_id FROM WISHLISTS WHERE attendee_id=:u AND event_id=:e',
-                u=uid,e=ident,
-            )
-            actions.append(act('Remove from saved events' if saved else 'Save event','wishlist',ident))
+            if not is_admin:
+                saved = uid is not None and db.one(
+                    'SELECT wishlist_id FROM WISHLISTS WHERE attendee_id=:u AND event_id=:e',
+                    u=uid,e=ident,
+                )
+                actions.append(act('Remove from saved events' if saved else 'Save event','wishlist',ident))
             clock = now()
             tiers = [tier for tier in s.types(ident) if tier['is_active'] == 1]
             inventory = {tier['ticket_type_id']: s.available(tier['ticket_type_id']) for tier in tiers}
@@ -129,26 +137,33 @@ class Screens:
             for t in tiers:
                 tid = t['ticket_type_id']
                 available = inventory[tid]
-                cards.append(card(t['ticket_type_name'],'INR '+str(t['price']),[['Available',str(available)],['Maximum per booking',str(t['max_per_booking'])]]))
-                if tid in on_sale and e['organizer_id']!=uid:
+                cards.append(card(t['ticket_type_name'],'INR '+str(t['price']),labeled_fields(t,'ticket_type_id')+[['Available',str(available)],['Maximum per booking',str(t['max_per_booking'])]]))
+                if not is_admin and tid in on_sale and e['organizer_id']!=uid:
                     if available: selections.append(f('quantity_'+str(t['ticket_type_id']),t['ticket_type_name']+' quantity','number','0'))
                     if can_join:
                         forms.append(form('Join waitlist: '+t['ticket_type_name'],'waitlist',tid,[f('quantity','Quantity','number','1')], submit_label='Join waitlist'))
             if selections: forms.insert(0,form('Choose tickets','reserve',None,selections,{'event_id':ident}, submit_label='Reserve tickets'))
-            if e['organizer_id']==uid: cards.append(card('Your hosted event','You may browse this event but cannot book its tickets or join its waitlist.'))
+            if not is_admin and e['organizer_id']==uid: cards.append(card('Your hosted event','You may browse this event but cannot book its tickets or join its waitlist.'))
             for r in db.rows('SELECT r.*,u.full_name FROM REVIEWS r JOIN USERS u ON u.user_id=r.attendee_id WHERE r.event_id=:e ORDER BY r.created_at DESC',e=ident): cards.append(card(str(r['rating'])+'/5 · '+r['full_name'],(r['review_title'] or '')+'\n'+(r['review_text'] or '')))
         else:
-            s.auth()
+            if name in ('bookings', 'saved', 'waitlists', 'review'):
+                s.attendee_access()
+            else:
+                s.auth()
             if name=='bookings':
                 for b in db.rows("SELECT * FROM BOOKINGS WHERE attendee_id=:u AND booking_status<>'EXPIRED' ORDER BY booking_datetime DESC",u=uid):
                     if b['booking_status']=='CANCELLED' and not any(p['payment_status']=='SUCCESS' for p in s.payments(b['booking_id'])): continue
-                    cards.append(card(db.get('EVENTS',b['event_id'])['event_title'],b['booking_reference']+' · '+b['booking_status'],actions=[nav('View booking','booking',b['booking_id'])]))
+                    cards.append(card(db.get('EVENTS',b['event_id'])['event_title'],b['booking_status'],
+                                      labeled_fields(b,'booking_reference','booking_id','event_id'),
+                                      [nav('View booking','booking',b['booking_id'])]))
             elif name=='booking':
-                b=s.booking(ident,admin=True); e=db.get('EVENTS',b['event_id']); result['title']='Booking confirmed' if b['booking_status']=='CONFIRMED' else e['event_title']; owner=b['attendee_id']==uid
+                b=s.booking(ident,admin=True); e=db.get('EVENTS',b['event_id']); result['title']='Booking confirmed' if b['booking_status']=='CONFIRMED' else e['event_title']; owner=b['attendee_id']==uid and not s.is_admin()
                 payments=s.payments(ident); pending=b['booking_status']=='PENDING_PAYMENT'; processing=any(p['payment_status']=='PROCESSING' for p in payments)
                 if pending: result['poll']=True
                 total=Decimal(str(b['subtotal_amount']))-Decimal(str(b['discount_amount']))+Decimal(str(b['platform_fee']))+Decimal(str(b['tax_amount']))
-                cards.append(card(b['booking_reference'],b['booking_status'],[['Subtotal','INR '+str(b['subtotal_amount'])],['Discount','INR '+str(b['discount_amount'])],['Platform fee','INR '+str(b['platform_fee'])],['Tax','INR '+str(b['tax_amount'])],['Total','INR '+str(total)],['Reservation expires',fmt(b['expires_at'])]]))
+                cards.append(card('Booking details',b['booking_status'],
+                                  labeled_fields(b,'booking_reference','booking_id','event_id')
+                                  + [['Subtotal','INR '+str(b['subtotal_amount'])],['Discount','INR '+str(b['discount_amount'])],['Platform fee','INR '+str(b['platform_fee'])],['Tax','INR '+str(b['tax_amount'])],['Total','INR '+str(total)],['Reservation expires',fmt(b['expires_at'])]]))
                 if pending and owner and not processing and b['expires_at']>now():
                     actions.append(act('Cancel booking','cancel-unpaid',ident))
                     terms=db.get('BOOKING_TERMS',ident)
@@ -178,44 +193,55 @@ class Screens:
                         forms.append(form('Attendee and payment details', 'confirm-booking', ident,
                                           holders + [method] + payment_fields, submit_label='Confirm booking'))
                         for d in db.all('DISCOUNT_CODES'):
-                            if d['discount_code_id']!=b['discount_code_id'] and s.discount_eligible(d,b): cards.append(card(d['code'],fmt(d['discount_value'])+(' percent off' if d['discount_type']=='PERCENT' else ' INR off'),[['Minimum booking','INR '+str(d['minimum_booking_amount'])],['Expires',fmt(d['valid_until'])]], [act('Apply discount code','apply-discount',ident,{'code':d['code']})]))
+                            if d['discount_code_id']!=b['discount_code_id'] and s.discount_eligible(d,b): cards.append(card('Discount code: '+d['code'],fmt(d['discount_value'])+(' percent off' if d['discount_type']=='PERCENT' else ' INR off'),[['Minimum booking','INR '+str(d['minimum_booking_amount'])],['Expires',fmt(d['valid_until'])]], [act('Apply discount code','apply-discount',ident,{'code':d['code']})]))
                         if b['discount_code_id']:
                             applied=db.get('DISCOUNT_CODES',b['discount_code_id'])
                             cards.append(card('Applied discount: '+applied['code'],'INR '+str(b['discount_amount'])+' off. This amount is reserved until your booking expires.'))
                             actions.append(act('Remove discount','apply-discount',ident,{'code':''}))
-                for p in payments: cards.append(card('Payment '+p['payment_reference'],p['payment_status'],[['Amount','INR '+str(p['amount'])],['Payment method',fmt(p['payment_method'])],['Message',p['failure_reason'] or 'Booking confirmation recorded.']]))
+                for p in payments:
+                    cards.append(card('Payment',p['payment_status'],labeled_fields(p,'payment_reference','payment_id')
+                                      + [['Amount','INR '+str(p['amount'])],['Payment method',fmt(p['payment_method'])],['Message',p['failure_reason'] or 'Booking confirmation recorded.']]))
                 tickets=s.tickets(ident)
                 for t in tickets:
                     actions_t=[nav('View ticket','pass',t['ticket_id'])] if owner and t['ticket_status'] in ('VALID','USED') else []
-                    title = t['ticket_code'] if owner else 'Ticket #' + str(t['ticket_id'])
-                    cards.append(card(title,t['ticket_status'],actions=actions_t))
-                if any(p['payment_status']=='SUCCESS' for p in payments):
+                    rows = labeled_fields(t,'ticket_id','ticket_code') if owner else labeled_fields(t,'ticket_id')
+                    cards.append(card('Ticket',t['ticket_status'],rows,actions=actions_t))
+                paid = next((p for p in payments if p['payment_status'] == 'SUCCESS'), None)
+                if paid:
                     if owner:
                         actions.append(nav('Receipt','receipt',ident))
                         if any(t['ticket_status'] in ('VALID','USED') for t in tickets) and e['event_status']!='CANCELLED':
                             actions.append(dict(label='Add to calendar',export='calendar',id=ident))
                     valid=[t for t in tickets if t['ticket_status']=='VALID']
-                    if valid and owner: forms.append(form('Cancel tickets','cancel-tickets',ident,[f('ticket_ids','Tickets to cancel','multi',[],options=[(t['ticket_id'],t['ticket_code']) for t in valid]),f('reason','Cancellation reason','multiline')], submit_label='Cancel selected tickets'))
+                    if valid and owner:
+                        if s.rescheduled_after_payment(b, paid):
+                            cards.append(card('Full refund after postponement',
+                                              'You paid before the schedule changed. If you cancel a valid ticket now, Eventify automatically refunds the full amount paid for it.'))
+                        forms.append(form('Cancel tickets','cancel-tickets',ident,[f('ticket_ids','Tickets to cancel','multi',[],options=[(t['ticket_id'],'Ticket code: '+t['ticket_code']) for t in valid]),f('reason','Cancellation reason','multiline')], submit_label='Cancel selected tickets'))
                     if owner and e['end_datetime']<=now() and any(t['ticket_status']=='USED' for t in tickets): actions.append(nav('Write a review','review',e['event_id']))
-                for r in db.rows('SELECT r.* FROM REFUNDS r JOIN PAYMENTS p ON p.payment_id=r.payment_id WHERE p.booking_id=:b ORDER BY r.initiated_at',b=ident): cards.append(card('Refund '+r['refund_reference'],r['refund_status'],[['Amount','INR '+str(r['refund_amount'])],['Reason',r['refund_reason']],['Processing note',r['failure_reason'] or 'Refund status is up to date.']]))
+                for r in db.rows('SELECT r.* FROM REFUNDS r JOIN PAYMENTS p ON p.payment_id=r.payment_id WHERE p.booking_id=:b ORDER BY r.initiated_at',b=ident):
+                    cards.append(card('Refund',r['refund_status'],labeled_fields(r,'refund_reference','refund_id')
+                                      + [['Amount','INR '+str(r['refund_amount'])],['Reason',r['refund_reason']],['Processing note',r['failure_reason'] or 'Refund status is up to date.']]))
             elif name in ('pass','receipt'):
                 if name=='pass':
                     t=db.get('TICKETS',ident); require(t,'Ticket unavailable.',403); b=s.booking(t['booking_id'])
                     require(t['ticket_status'] in ('VALID','USED'),'Ticket unavailable.'); h=db.get('TICKET_HOLDERS',ident); e=db.get('EVENTS',b['event_id'])
-                    cards.append(card(e['event_title'],fmt(e['start_datetime']),[['Ticket',t['ticket_code']],['Attendee',h['full_name']],['Booking',b['booking_reference']],['Status',t['ticket_status']]],qr=t['qr_token']))
+                    cards.append(card(e['event_title'],fmt(e['start_datetime']),
+                                      labeled_fields(t,'ticket_id','ticket_code')+labeled_fields(b,'booking_reference','event_id')
+                                      + [['Attendee',h['full_name']],['Status',t['ticket_status']]],qr=t['qr_token']))
                 else:
                     b=s.booking(ident); require(any(p['payment_status']=='SUCCESS' for p in s.payments(ident)),'Receipt is available after confirmation.')
-                    e=db.get('EVENTS',b['event_id']); cards.append(card('Eventify receipt',e['event_title'],pairs(b,('attendee_id','event_id','discount_code_id','expires_at'))))
+                    e=db.get('EVENTS',b['event_id']); cards.append(card('Eventify receipt',e['event_title'],pairs(b,('attendee_id','discount_code_id','expires_at'))))
                     result['print']=True
             elif name=='saved':
                 for w in db.rows('SELECT * FROM WISHLISTS WHERE attendee_id=:u ORDER BY added_at DESC',u=uid):
-                    e=db.get('EVENTS',w['event_id']); cards.append(card(e['event_title'],fmt(e['start_datetime']),actions=[nav('View','event',e['event_id']),act('Remove','wishlist',e['event_id'])],image=self.event_image(e)))
+                    e=db.get('EVENTS',w['event_id']); cards.append(card(e['event_title'],fmt(e['start_datetime']),labeled_fields(e,'event_id'),actions=[nav('View','event',e['event_id']),act('Remove','wishlist',e['event_id'])],image=self.event_image(e)))
             elif name=='waitlists':
                 for w in db.rows('SELECT * FROM WAITLISTS WHERE attendee_id=:u ORDER BY joined_at DESC',u=uid):
                     t=db.get('TICKET_TYPES',w['ticket_type_id']); e=db.get('EVENTS',t['event_id']); buttons=[]
                     if w['waitlist_status']=='OFFERED' and not db.get('WAITLIST_CLAIMS',w['waitlist_id']): buttons.append(act('Claim tickets','claim-waitlist',w['waitlist_id']))
                     if w['waitlist_status'] in ('WAITING','OFFERED') and not db.get('WAITLIST_CLAIMS',w['waitlist_id']): buttons.append(act('Leave waitlist','leave-waitlist',w['waitlist_id']))
-                    cards.append(card(e['event_title'],w['waitlist_status'],[['Ticket type',t['ticket_type_name']],['Quantity',str(w['quantity_requested'])],['Offer expires',fmt(w['offer_expires_at'])]],buttons))
+                    cards.append(card(e['event_title'],w['waitlist_status'],labeled_fields(w,'waitlist_id','ticket_type_id')+labeled_fields(e,'event_id')+[['Ticket type',t['ticket_type_name']],['Quantity',str(w['quantity_requested'])],['Offer expires',fmt(w['offer_expires_at'])]],buttons))
             elif name=='notifications':
                 for n in db.rows('SELECT * FROM NOTIFICATIONS WHERE user_id=:u ORDER BY created_at DESC',u=uid): cards.append(card(n['title'],n['message'],[['Received',fmt(n['created_at'])],['Status','Read' if n['read_at'] else 'Unread']],[] if n['read_at'] else [act('Mark as read','read-notification',n['notification_id'])]))
             elif name=='profile':
@@ -239,7 +265,7 @@ class Screens:
             elif name=='manage':
                 e, grants = s.event_workspace(ident)
                 result['title'] = e['event_title']
-                cards.append(card('Event status',e['event_status'],[['Review feedback',e['rejection_reason'] or 'No rejection feedback']]))
+                cards.append(card('Event status',e['event_status'],labeled_fields(e,'event_id')+[['Review feedback',e['rejection_reason'] or 'No rejection feedback']]))
                 if 'edit' in grants: actions.append(nav('Edit event','event-editor',ident))
                 if 'tickets' in grants: actions.append(nav('Tickets and discounts','inventory',ident))
                 if 'team' in grants: actions.append(nav('Team','team',ident))
@@ -259,23 +285,29 @@ class Screens:
                 bookings=db.rows('SELECT * FROM BOOKINGS WHERE event_id=:e ORDER BY booking_datetime DESC',e=ident)
                 paid=db.one("SELECT COALESCE(SUM(p.amount),0) revenue FROM PAYMENTS p JOIN BOOKINGS b ON b.booking_id=p.booking_id WHERE b.event_id=:e AND p.payment_status='SUCCESS'",e=ident)['revenue']
                 cards.append(card('Overview','Booking summary',[['Bookings',str(len(bookings))],['Gross receipts','INR '+str(paid)]]))
-                for b in bookings: cards.append(card(b['booking_reference'],b['booking_status'],[['Attendee',db.get('USERS',b['attendee_id'])['full_name']],['Ticket count',str(len(s.tickets(b['booking_id'])))]]))
+                for b in bookings:
+                    cards.append(card('Booking',b['booking_status'],labeled_fields(b,'booking_reference','booking_id')
+                                      + [['Attendee',db.get('USERS',b['attendee_id'])['full_name']],['Ticket count',str(len(s.tickets(b['booking_id'])))]]))
             elif name in ('event-editor','tier-editor','discount-editor','venue-editor','category-editor'):
                 return self.editor(name,ident,args)
             elif name=='inventory':
                 e=s.event_access(ident,'tickets'); actions.extend([nav('Add ticket type','tier-editor',None,event_id=ident),nav('Create offer','discount-editor',None,event_id=ident)])
-                for t in s.types(ident): cards.append(card(t['ticket_type_name'],'INR '+str(t['price']),[['Available',str(s.available(t['ticket_type_id']))]], [nav('Edit','tier-editor',t['ticket_type_id'],event_id=ident)]))
-                for d in db.rows('SELECT * FROM DISCOUNT_CODES WHERE event_id=:e OR (event_id IS NULL AND created_by_organizer_id=:u)',e=ident,u=uid): cards.append(card(d['code'],'Active' if d['is_active'] else 'Inactive', [['Minimum booking','INR '+str(d['minimum_booking_amount'])],['Uses',str(d['usage_count'])]], [nav('Edit','discount-editor',d['discount_code_id'],event_id=ident)]+([act('Remove discount','remove-discount',d['discount_code_id'])] if d['is_active'] else [])))
+                for t in s.types(ident):
+                    cards.append(card(t['ticket_type_name'],'INR '+str(t['price']),labeled_fields(t,'ticket_type_id')+[['Available',str(s.available(t['ticket_type_id']))]], [nav('Edit','tier-editor',t['ticket_type_id'],event_id=ident)]))
+                for d in db.rows('SELECT * FROM DISCOUNT_CODES WHERE event_id=:e OR (event_id IS NULL AND created_by_organizer_id=:u)',e=ident,u=uid):
+                    cards.append(card('Discount offer','Active' if d['is_active'] else 'Inactive',
+                                      [['Discount code',d['code']]]+labeled_fields(d,'discount_code_id')+[['Minimum booking','INR '+str(d['minimum_booking_amount'])],['Uses',str(d['usage_count'])]], [nav('Edit','discount-editor',d['discount_code_id'],event_id=ident)]+([act('Remove discount','remove-discount',d['discount_code_id'])] if d['is_active'] else [])))
             elif name=='venues':
                 require(db.get('ORGANIZERS',uid) or db.get('ADMINS',uid),'Organizer access required.',403); actions.append(nav('Add venue','venue-editor'))
-                for v in db.all('VENUES'): cards.append(card(v['venue_name'],v['address']+', '+v['city'],[['Capacity',str(v['capacity'])]], [nav('Edit','venue-editor',v['venue_id'])] if db.get('ADMINS',uid) else []))
+                for v in db.all('VENUES'): cards.append(card(v['venue_name'],v['address']+', '+v['city'],labeled_fields(v,'venue_id')+[['Capacity',str(v['capacity'])]], [nav('Edit','venue-editor',v['venue_id'])] if db.get('ADMINS',uid) else []))
             elif name=='team':
                 e=s.event_access(ident,'team'); is_owner=e['organizer_id']==uid
                 if is_owner: forms.append(form('Invite registered organizer','invite',ident,[f('email','Email','email'),f('assigned_role','Role',value='Event manager')]+[f(k,k.title(),'bool',False) for k in ('edit','tickets','checkin','team')], submit_label='Send invitation'))
                 for c in db.rows('SELECT * FROM CO_ORGANIZERS WHERE event_id=:e',e=ident): cards.append(card(db.get('USERS',c['organizer_id'])['full_name'],c['assigned_role']+' · '+c['invitation_status'],pairs(c['permissions'] or {}),[act('Revoke access','revoke-invite',c['co_organizer_id'])] if is_owner and c['invitation_status']!='REVOKED' else []))
             elif name=='checkin':
                 s.event_access(ident,'checkin'); forms.append(form('Check in a ticket','checkin',ident,[f('token','Ticket code or QR token','scan'),f('location','Entry point',required=False)], submit_label='Check in'))
-                for t in db.rows("SELECT t.*,h.full_name FROM TICKETS t JOIN BOOKINGS b ON b.booking_id=t.booking_id JOIN TICKET_HOLDERS h ON h.ticket_id=t.ticket_id WHERE b.event_id=:e AND t.ticket_status IN ('VALID','USED') ORDER BY h.full_name",e=ident): cards.append(card(t['full_name'],t['ticket_code']+' · '+t['ticket_status']))
+                for t in db.rows("SELECT t.*,h.full_name FROM TICKETS t JOIN BOOKINGS b ON b.booking_id=t.booking_id JOIN TICKET_HOLDERS h ON h.ticket_id=t.ticket_id WHERE b.event_id=:e AND t.ticket_status IN ('VALID','USED') ORDER BY h.full_name",e=ident):
+                    cards.append(card(t['full_name'],t['ticket_status'],labeled_fields(t,'ticket_id','ticket_code','booking_id')))
             elif name.startswith('admin') or name=='audit':
                 return self.admin_screen(name,ident,args)
             else: raise Problem('Screen unavailable.',404)
@@ -333,41 +365,44 @@ class Screens:
             cards.append(card('Control center','Platform overview',[[t.title(),str(db.one('SELECT COUNT(*) n FROM '+t)['n'])] for t in ['USERS','EVENTS','BOOKINGS','PAYMENTS']]))
         elif name=='admin-users':
             for user in db.all('USERS'):
-                cards.append(card(user['full_name'],user['email']+' · '+user['account_status']))
+                cards.append(card(user['full_name'],user['account_status'],labeled_fields(user,'user_id','email')))
                 if user['user_id']!=s.uid: forms.append(form('Manage '+user['full_name'],'user-status',user['user_id'],[f('status','Status','choice',user['account_status'],options=choices(['ACTIVE','SUSPENDED','DEACTIVATED'])),f('reason','Reason','multiline')], submit_label='Update user status'))
         elif name=='admin-organizers':
             for org in db.all('ORGANIZERS'):
-                cards.append(card(org['organization_name'] or 'Organizer',org['verification_status']))
+                cards.append(card(org['organization_name'] or 'Organizer',org['verification_status'],labeled_fields(org,'organizer_id')))
                 forms.append(form('Verify organizer','verify-organizer',org['organizer_id'],[f('status','Decision','choice','VERIFIED',options=choices(['VERIFIED','REJECTED'])),f('reason','Reason (required for rejection)','multiline',required=False)], submit_label='Save decision'))
         elif name=='admin-events':
             for e in db.all('EVENTS'):
-                cards.append(card(e['event_title'],e['event_status'],actions=[nav('Inspect event','event',e['event_id'])]))
+                cards.append(card(e['event_title'],e['event_status'],labeled_fields(e,'event_id'),actions=[nav('Inspect event','event',e['event_id'])]))
                 if e['event_status']=='PENDING_APPROVAL': forms.append(form('Review '+e['event_title'],'moderate-event',e['event_id'],[f('decision','Decision','choice','Approve',options=choices(['Approve','Reject'])),f('reason','Reason (required for rejection)','multiline',required=False)], submit_label='Save decision'))
         elif name in ('admin-bookings','admin-payments'):
-            records=db.all('BOOKINGS' if name=='admin-bookings' else 'PAYMENTS')
-            for r in reversed(records): cards.append(card(r.get('booking_reference',r.get('payment_reference')),r.get('booking_status',r.get('payment_status')),pairs(r),[nav('View booking','booking',r['booking_id'])]))
+            kind = 'booking' if name == 'admin-bookings' else 'payment'
+            records = db.all('BOOKINGS' if kind == 'booking' else 'PAYMENTS')
+            for r in reversed(records):
+                cards.append(card(kind.capitalize(),r[kind+'_status'],pairs(r),[nav('View booking','booking',r['booking_id'])]))
         elif name=='admin-refunds':
             cards.append(policy_card('Refund review rules',REFUND_REVIEW_POLICY))
             for r in reversed(db.all('REFUNDS')):
                 payment=db.get('PAYMENTS',r['payment_id']); booking=db.get('BOOKINGS',payment['booking_id']); basis=db.get('REFUND_BASIS',r['refund_id'])
-                cards.append(card(r['refund_reference'],r['refund_status'],pairs(r)+pairs(basis or {},('refund_id',)),[nav('View booking','booking',booking['booking_id'])]))
+                cards.append(card('Refund',r['refund_status'],pairs(r)+pairs(basis or {},('refund_id',)),[nav('View booking','booking',booking['booking_id'])]))
                 if basis and basis['automatic']:
                     cards.append(policy_card('Automatic policy refund',(
                         ('Action', 'Rule'),
                         ('Manual review', 'Unavailable for automatic refunds.'),
                         ('Retry', 'Keeps the original amount and policy calculation.'),
                     )))
-                    if r['refund_status']=='FAILED': actions.append(act('Retry '+r['refund_reference'],'retry-refund',r['refund_id']))
+                    if r['refund_status']=='FAILED': actions.append(act('Retry refund (reference: '+r['refund_reference']+')','retry-refund',r['refund_id']))
                 elif booking['attendee_id']!=s.uid and r['refund_status'] in ('PENDING','UNDER_REVIEW','FAILED'):
-                    forms.append(form('Review '+r['refund_reference'],'refund-decision',r['refund_id'],[f('decision','Decision','choice','Needs review',options=choices(['Approve','Needs review','Reject','Fail processing'])),f('reason','Decision reason','multiline')], submit_label='Save decision'))
+                    forms.append(form('Review refund (reference: '+r['refund_reference']+')','refund-decision',r['refund_id'],[f('decision','Decision','choice','Needs review',options=choices(['Approve','Needs review','Reject','Fail processing'])),f('reason','Decision reason','multiline')], submit_label='Save decision'))
         elif name=='admin-discounts':
             for d in reversed(db.all('DISCOUNT_CODES')):
                 control=db.get('DISCOUNT_CONTROLS',d['discount_code_id']); blocked=bool(control and control['restricted'])
-                cards.append(card(d['code'],'Admin restricted' if blocked else 'Active' if d['is_active'] else 'Inactive',pairs(d),[nav('Audit history','audit',d['discount_code_id'])]))
-                forms.append(form('Manage '+d['code'],'moderate-discount',d['discount_code_id'],[f('decision','Decision','choice','Remove restriction' if blocked else 'Deactivate',options=choices(['Remove restriction'] if blocked else ['Deactivate'])),f('reason','Mandatory reason','multiline')], submit_label='Save decision'))
+                cards.append(card('Discount offer','Admin restricted' if blocked else 'Active' if d['is_active'] else 'Inactive',[['Discount code',d['code']]]+pairs(d,('code',)),[nav('Audit history','audit',d['discount_code_id'])]))
+                forms.append(form('Manage discount (code: '+d['code']+')','moderate-discount',d['discount_code_id'],[f('decision','Decision','choice','Remove restriction' if blocked else 'Deactivate',options=choices(['Remove restriction'] if blocked else ['Deactivate'])),f('reason','Mandatory reason','multiline')], submit_label='Save decision'))
         elif name=='admin-categories':
+            result['title'] = 'Manage Event Categories'
             actions.append(nav('Create category','category-editor'))
-            for c in db.all('CATEGORIES'): cards.append(card(c['category_name'],'Active' if c['is_active'] else 'Inactive',actions=[nav('Edit','category-editor',c['category_id'])]))
+            for c in db.all('CATEGORIES'): cards.append(card(c['category_name'],'Active' if c['is_active'] else 'Inactive',labeled_fields(c,'category_id'),actions=[nav('Edit','category-editor',c['category_id'])]))
         elif name=='audit':
             for entry in db.rows('SELECT * FROM AUDIT_LOGS ORDER BY created_at DESC, audit_log_id DESC'):
                 if ident and not (entry['entity_type']=='DISCOUNT_CODES' and entry['entity_id']==ident): continue
@@ -380,7 +415,7 @@ class Screens:
                 for key in dict.fromkeys(list(old)+list(new)):
                     if old.get(key)==new.get(key) or key in ('password_hash', 'qr_token', 'ticket_code'):
                         continue
-                    rows.append([key.replace('_',' ').title(),fmt(old.get(key))+' → '+fmt(new.get(key))])
-                cards.append(card(entry['action_type'].replace('_',' ').title(),(actor['full_name'] if actor else 'System')+' · '+fmt(entry['created_at']),[['Record',entry['entity_type']+' '+str(entry['entity_id'])]]+rows))
+                    rows.append([field_label(key),fmt(old.get(key))+' → '+fmt(new.get(key))])
+                cards.append(card(entry['action_type'].replace('_',' ').title(),(actor['full_name'] if actor else 'System')+' · '+fmt(entry['created_at']),[['Record type',entry['entity_type']],['Record ID',str(entry['entity_id'])]]+rows))
         else: raise Problem('Screen unavailable.',404)
         return result

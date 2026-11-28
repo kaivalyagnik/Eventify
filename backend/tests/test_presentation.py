@@ -38,7 +38,10 @@ class PresentationTests(unittest.TestCase):
         checkout_policy = next(c['policy_table'] for c in booking['cards'] if 'policy_table' in c)
         self.assertEqual(checkout_policy,event_policy)
         self.assertEqual([row[1] for row in event_policy['rows']],
-                         ['100%','75%','50%','No refund','100% for remaining valid tickets'])
+                         ['100%','75%','50%','No refund','100% for remaining valid tickets',
+                          'Automatic refund of 100% of the ticket amount paid if payment was made before the schedule change'])
+        self.assertEqual(event_policy['rows'][-1][0],
+                         'Attendee cancels a valid ticket after the organizer postpones the event')
         self.action('accept-policy',bid,{'agree':True})
         response=self.client.get('/api/screens/booking',query_string={'id':bid},headers={'Authorization':'Bearer '+self.token})
         self.assertTrue(any(a.get('command')=='confirm-booking' for a in response.json['forms']))

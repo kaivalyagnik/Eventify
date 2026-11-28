@@ -58,9 +58,10 @@ def create_app(test_config=None):
         return row
     def roles(db,user):
         if not user: return []
-        result=['Attendee']
+        is_admin = bool(db.get('ADMINS',user['user_id']))
+        result=[] if is_admin else ['Attendee']
         if db.get('ORGANIZERS',user['user_id']): result.append('Organizer')
-        if db.get('ADMINS',user['user_id']): result.append('Admin')
+        if is_admin: result.append('Admin')
         return result
     def session(db,user):
         token=secrets.token_urlsafe(48)

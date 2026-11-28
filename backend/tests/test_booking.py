@@ -70,8 +70,20 @@ class BookingTests(unittest.TestCase):
         self.assertFalse(any(a.get('screen') == 'receipt' or a.get('export') for a in actions))
         self.action('accept-policy', bid, {'agree': True})
         self.confirm(bid)
-        self.assertTrue(self.screen('receipt', bid).json['print'])
-        self.assertEqual(self.screen('pass', tid).status_code, 200)
+        booking = self.db.get('BOOKINGS', bid)
+        payment, = Service(self.db).payments(bid)
+        labels = dict(row for card in self.screen('booking', bid).json['cards'] for row in card['rows'])
+        self.assertEqual(labels['Booking Reference'], booking['booking_reference'])
+        self.assertEqual(labels['Booking ID'], str(bid))
+        self.assertEqual(labels['Event ID'], str(booking['event_id']))
+        self.assertEqual(labels['Ticket ID'], str(tid))
+        self.assertEqual(labels['Payment Reference'], payment['payment_reference'])
+        receipt = self.screen('receipt', bid).json
+        self.assertTrue(receipt['print'])
+        self.assertIn(['Booking Reference', booking['booking_reference']], receipt['cards'][0]['rows'])
+        ticket_pass = self.screen('pass', tid)
+        self.assertEqual(ticket_pass.status_code, 200)
+        self.assertIn(['Ticket ID', str(tid)], ticket_pass.json['cards'][0]['rows'])
         calendar = self.client.get('/api/calendar/' + str(bid), headers=header)
         self.assertEqual(calendar.status_code, 200)
         self.assertIn('BEGIN:VEVENT', calendar.text)
@@ -137,6 +149,35 @@ class BookingTests(unittest.TestCase):
         self.assertEqual(audit.status_code, 200)
         self.assertNotIn(ticket['qr_token'], audit.text)
         self.assertNotIn(ticket['ticket_code'], audit.text)
+
+    def test_admin_event_and_legacy_booking_are_read_only(self):
+        event_id = self.event['event_id']
+        ticket_type_id = self.tier['ticket_type_id']
+        event = self.screen('event', event_id, self.admin_token).json
+        self.assertEqual(event['roles'], ['Admin'])
+        self.assertEqual(event['actions'], [])
+        self.assertEqual(event['forms'], [])
+        self.action('reserve', data={'event_id': event_id, 'items': [
+            {'ticket_type_id': ticket_type_id, 'quantity': 1},
+        ]}, token=self.admin_token, status=403)
+
+        bid = self.reserve(2)
+        self.db.update('BOOKINGS', bid, {'attendee_id': self.admin['user_id']})
+        self.connection.commit()
+        attendee_event = self.screen('event', event_id).json
+        self.assertEqual([form['command'] for form in attendee_event['forms']], ['waitlist'])
+        self.assertEqual(self.screen('event', event_id, self.admin_token).json['forms'], [])
+        self.action('waitlist', ticket_type_id, {'quantity': 1}, self.admin_token, status=403)
+        self.action('claim-waitlist', ticket_type_id, token=self.admin_token, status=403)
+        self.action('wishlist', event_id, token=self.admin_token, status=403)
+        for command in ('confirm-booking', 'test-payment', 'accept-policy', 'cancel-unpaid',
+                        'cancel-tickets', 'apply-discount', 'holders'):
+            self.action(command, bid, token=self.admin_token, status=403)
+        legacy = self.screen('booking', bid, self.admin_token).json
+        self.assertEqual(legacy['actions'], [])
+        self.assertEqual(legacy['forms'], [])
+        self.assertEqual(self.db.get('BOOKINGS', bid)['booking_status'], 'PENDING_PAYMENT')
+        self.assertTrue(self.screen('admin-bookings', bid, self.admin_token).json['cards'])
 
     def test_decline_retry_and_delayed_confirmation(self):
         bid = self.reserve()

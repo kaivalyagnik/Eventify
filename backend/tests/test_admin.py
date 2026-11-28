@@ -73,6 +73,9 @@ class AdminTests(unittest.TestCase):
         self.action('moderate-event',self.event['event_id'],{'decision':'Approve'},self.admin_token,status=400)
 
     def test_categories_reject_missing_ids_cycles_and_non_boolean_flags(self):
+        screen = self.screen('admin-categories').json
+        self.assertEqual(screen['title'], 'Manage Event Categories')
+        self.assertIn(['Category ID', str(self.event['category_id'])], screen['cards'][0]['rows'])
         data={'category_name':'New','is_active':True}
         self.action('save-category',999,data,self.admin_token,status=404)
         self.assertEqual(self.screen('category-editor',999).status_code,404)

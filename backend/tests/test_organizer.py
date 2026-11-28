@@ -1,6 +1,8 @@
 import unittest
 from datetime import datetime, timedelta
+from unittest.mock import patch
 from rules import now, schedule, Problem
+from service import Service
 import tests.test_system as fixtures
 
 class OrganizerTests(unittest.TestCase):
@@ -36,16 +38,57 @@ class OrganizerTests(unittest.TestCase):
                             for card in self.client.get('/api/screens/discover').json['cards']))
         self.assertTrue(any('New schedule:' in n['message'] for n in self.db.all('NOTIFICATIONS')))
 
-    def test_previously_published_postponed_event_remains_visible_without_old_dates(self):
+    def test_event_with_pending_dates_is_hidden_from_discover_but_remains_manageable(self):
         eid = self.event['event_id']
-        self.db.update('EVENTS',eid,{'event_status':'POSTPONED','end_datetime':now()-timedelta(days=1),
-                                   'start_datetime':now()-timedelta(days=2)})
+        self.db.update('EVENTS',eid,{'event_status':'POSTPONED'})
         self.connection.commit()
         cards = self.client.get('/api/screens/discover').json['cards']
-        self.assertIn('New date pending',cards[0]['subtitle'])
+        self.assertFalse(any(action['id'] == eid for card in cards for action in card['actions']))
+        organizer = self.client.get('/api/screens/organizer', headers={'Authorization': 'Bearer '+self.orgtoken}).json
+        event_card = next(card for card in organizer['cards'] if card['title'] == self.event['event_title'])
+        self.assertNotIn('Event ID', dict(event_card['rows']))
+        self.assertTrue(any(action['screen'] == 'manage' and action['id'] == eid for action in event_card['actions']))
         details = self.client.get(f'/api/screens/event?id={eid}').json
         self.assertEqual(details['forms'],[])
         self.assertIn(['Schedule','New date pending'],details['cards'][0]['rows'])
+        self.assertIn(['Event ID', str(eid)], details['cards'][0]['rows'])
+
+    def test_only_tickets_paid_before_postponement_receive_automatic_full_refund(self):
+        eid = self.event['event_id']
+        earlier = self.reserve()
+        self.db.update('BOOKINGS', earlier, {'discount_amount': 20})
+        self.connection.commit()
+        self.pay(earlier)
+        start = self.event['start_datetime'] + timedelta(days=10)
+        self.action('event-status', eid, {
+            'decision': 'Postpone', 'reason': 'Venue maintenance',
+            'start_datetime': start.isoformat() + 'Z',
+            'end_datetime': (start + timedelta(hours=2)).isoformat() + 'Z',
+        }, self.orgtoken)
+        later = self.reserve(token=self.other_token)
+        self.pay(later, self.other_token, key='paid-after-postponement')
+        service = Service(self.db)
+        earlier_ticket = service.tickets(earlier)[0]['ticket_id']
+        later_ticket = service.tickets(later)[0]['ticket_id']
+        for bid, token, expected in [(earlier, self.token, True), (later, self.other_token, False)]:
+            screen = self.client.get(f'/api/screens/booking?id={bid}', headers={'Authorization': 'Bearer '+token}).json
+            self.assertEqual(any(card['title'] == 'Full refund after postponement' for card in screen['cards']), expected)
+
+        with patch('service.now', return_value=start - timedelta(hours=1)):
+            for bid, tid, token in [(earlier, earlier_ticket, self.token), (later, later_ticket, self.other_token)]:
+                self.action('cancel-tickets', bid, {'ticket_ids': [tid], 'reason': 'Plans changed'}, token)
+            self.action('cancel-tickets', earlier, {'ticket_ids': [earlier_ticket], 'reason': 'Retry'}, status=400)
+
+        refund, = self.db.all('REFUNDS')
+        self.assertEqual((refund['ticket_id'], refund['refund_amount'], refund['refund_status']),
+                         (earlier_ticket, 80, 'COMPLETED'))
+        basis = self.db.get('REFUND_BASIS', refund['refund_id'])
+        self.assertEqual((basis['automatic'], basis['percentage']), (1, 100))
+        self.assertEqual(self.db.get('BOOKINGS', earlier)['booking_status'], 'REFUNDED')
+        self.assertEqual(self.db.get('TICKETS', later_ticket)['ticket_status'], 'CANCELLED')
+        refunds = self.client.get('/api/screens/admin-refunds', headers={'Authorization': 'Bearer '+self.admin_token}).json
+        self.assertTrue(any(card['title'] == 'Automatic policy refund' for card in refunds['cards']))
+        self.assertEqual(refunds['forms'], [])
 
     def event_data(self,**changes):
         result={key:self.event[key] for key in ('category_id','venue_id','event_title','description')}

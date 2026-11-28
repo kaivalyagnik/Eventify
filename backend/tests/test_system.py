@@ -85,13 +85,14 @@ class ApiTest(unittest.TestCase):
         claimed=self.action('claim-waitlist',wait['waitlist_id'],token=self.other_token)['booking_id']
         self.action('claim-waitlist',wait['waitlist_id'],token=self.other_token,status=400)
         self.assertEqual(self.db.get('BOOKINGS',claimed)['attendee_id'],self.other['user_id'])
-    def test_refund_and_admin_self_review(self):
-        bid=self.reserve(token=self.admin_token);self.pay(bid,self.admin_token)
+    def test_refund_after_attendee_cancellation(self):
+        bid=self.reserve();self.pay(bid)
         t=Service(self.db).tickets(bid)[0]
-        self.action('cancel-tickets',bid,{'ticket_ids':[t['ticket_id']],'reason':'Plans changed'},self.admin_token)
-        refund=self.db.all('REFUNDS')[0];self.assertEqual(refund['refund_status'],'COMPLETED')
-        self.action('refund-decision',refund['refund_id'],{'decision':'Reject','reason':'Self'},self.admin_token,status=403)
-        self.action('cancel-tickets',bid,{'ticket_ids':[t['ticket_id']],'reason':'Duplicate'},self.admin_token,status=400)
+        self.action('cancel-tickets',bid,{'ticket_ids':[t['ticket_id']],'reason':'Plans changed'})
+        refund=self.db.all('REFUNDS')[0];self.assertEqual(refund['refund_status'],'PENDING')
+        self.action('refund-decision',refund['refund_id'],{'decision':'Approve','reason':'Eligible refund'},self.admin_token)
+        self.assertEqual(self.db.get('REFUNDS',refund['refund_id'])['refund_status'],'COMPLETED')
+        self.action('cancel-tickets',bid,{'ticket_ids':[t['ticket_id']],'reason':'Duplicate'},status=400)
     def test_discount_scope_and_removal(self):
         d=self.db.insert('DISCOUNT_CODES',dict(event_id=None,created_by_organizer_id=self.organizer['user_id'],code='SAVE10',discount_type='PERCENT',discount_value=10,minimum_booking_amount=100,maximum_discount_amount=None,usage_limit=1,usage_count=0,valid_from=now()-timedelta(days=1),valid_until=now()+timedelta(days=1),is_active=1)); self.connection.commit()
         bid=self.reserve();self.action('apply-discount',bid,{'code':'SAVE10'})
@@ -102,7 +103,7 @@ class ApiTest(unittest.TestCase):
         self.action('apply-discount',bid,{'code':''});self.action('apply-discount',bid,{'code':'SAVE10'},status=400)
     def test_screens(self):
         for screen in ('discover','saved','bookings','notifications','waitlists','profile','organizer','admin','admin-users','admin-discounts','audit'):
-            token=self.orgtoken if screen=='organizer' else self.admin_token
+            token=self.orgtoken if screen=='organizer' else self.admin_token if screen.startswith('admin') or screen=='audit' else self.token
             response=self.client.get('/api/screens/'+screen,headers={'Authorization':'Bearer '+token})
             self.assertEqual(response.status_code,200,(screen,response.json))
 

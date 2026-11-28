@@ -79,15 +79,24 @@ class RefundTests(unittest.TestCase):
         self.assertEqual(self.db.get('TICKETS',tickets[0]['ticket_id'])['ticket_status'],'CANCELLED')
         self.decide(refund,'Approve',status=400)
 
-    def test_admin_own_refund_is_automatic_and_cannot_be_reviewed(self):
-        bid,tickets,refund=self.cancel(hours=24,token=self.admin_token)
+    def legacy_admin_refund(self, hours=168):
+        bid, tickets, refund = self.cancel(hours=hours)
+        self.db.update('BOOKINGS', bid, {'attendee_id': self.admin['user_id']})
+        self.db.update('REFUND_BASIS', refund['refund_id'], {'automatic': 1})
+        self.db.update('REFUNDS', refund['refund_id'], {'refund_status': 'PROCESSING'})
+        Service(self.db).settle_refunds()
+        self.connection.commit()
+        return bid, tickets, self.db.get('REFUNDS', refund['refund_id'])
+
+    def test_legacy_admin_own_refund_is_automatic_and_cannot_be_reviewed(self):
+        bid,tickets,refund=self.legacy_admin_refund(hours=24)
         self.assertEqual(refund['refund_amount'],50)
         self.assertEqual(refund['refund_status'],'COMPLETED')
         self.assertEqual(self.db.get('REFUND_BASIS',refund['refund_id'])['automatic'],1)
         self.decide(refund,'Reject',status=403)
 
     def test_automatic_retry_keeps_amount_and_finishes_once(self):
-        bid,tickets,refund=self.cancel(token=self.admin_token)
+        bid,tickets,refund=self.legacy_admin_refund()
         self.db.update('REFUNDS',refund['refund_id'],{'refund_status':'FAILED','completed_at':None,'gateway_refund_id':None})
         self.db.update('TICKETS',tickets[0]['ticket_id'],{'ticket_status':'CANCELLED'})
         self.connection.commit()

@@ -6,6 +6,23 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  testWidgets('Admin navigation shows the control center and hides attendee sections', (tester) async {
+    final api = Api(client: MockClient((_) async => http.Response(jsonEncode({
+      'title': 'Discover events',
+      'roles': ['Admin'],
+    }), 200)))..token = 'admin-session';
+    await tester.pumpWidget(EventifyApp(api: api));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Open navigation menu'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Discover'), findsOneWidget);
+    expect(find.text('Admin control center'), findsOneWidget);
+    expect(find.text('Saved events'), findsNothing);
+    expect(find.text('Bookings'), findsNothing);
+    expect(find.text('Waitlists'), findsNothing);
+  });
+
   testWidgets('Policy table wraps its cells on a narrow screen', (tester) async {
     final client = MockClient((_) async => http.Response(jsonEncode({
       'title': 'Organizer workspace',

@@ -301,12 +301,17 @@ class _EventifyHomeState extends State<EventifyHome> {
   @override
   Widget build(BuildContext context) {
     final cards = document?['cards'] as List? ?? const [];
+    final isAdmin = api.roles.contains('Admin');
     final entries = <(String, String, IconData)>[
-      ('Discover', 'discover', Icons.explore), ('Saved events', 'saved', Icons.favorite_border),
-      ('Bookings', 'bookings', Icons.confirmation_number_outlined), ('Waitlists', 'waitlists', Icons.list),
+      ('Discover', 'discover', Icons.explore),
+      if (!isAdmin) ...[
+        ('Saved events', 'saved', Icons.favorite_border),
+        ('Bookings', 'bookings', Icons.confirmation_number_outlined),
+        ('Waitlists', 'waitlists', Icons.list),
+      ],
       ('Notifications', 'notifications', Icons.notifications_none), ('Profile', 'profile', Icons.person_outline),
       if (api.roles.contains('Organizer')) ('Organizer workspace', 'organizer', Icons.event),
-      if (api.roles.contains('Admin')) ('Admin control center', 'admin', Icons.admin_panel_settings_outlined),
+      if (isAdmin) ('Admin control center', 'admin', Icons.admin_panel_settings_outlined),
     ];
     return Scaffold(
       appBar: AppBar(title: Text(document?['title']?.toString() ?? 'Eventify'), actions: [IconButton(onPressed: loading ? null : load, tooltip: 'Refresh', icon: const Icon(Icons.refresh)), if (history.isNotEmpty) IconButton(onPressed: () { place = history.removeLast(); load(); }, tooltip: 'Back', icon: const Icon(Icons.arrow_back))]),
