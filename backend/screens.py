@@ -305,8 +305,17 @@ class Screens:
                 if is_owner: forms.append(form('Invite registered organizer','invite',ident,[f('email','Email','email'),f('assigned_role','Role',value='Event manager')]+[f(k,k.title(),'bool',False) for k in ('edit','tickets','checkin','team')], submit_label='Send invitation'))
                 for c in db.rows('SELECT * FROM CO_ORGANIZERS WHERE event_id=:e',e=ident): cards.append(card(db.get('USERS',c['organizer_id'])['full_name'],c['assigned_role']+' · '+c['invitation_status'],pairs(c['permissions'] or {}),[act('Revoke access','revoke-invite',c['co_organizer_id'])] if is_owner and c['invitation_status']!='REVOKED' else []))
             elif name=='checkin':
-                s.event_access(ident,'checkin'); forms.append(form('Check in a ticket','checkin',ident,[f('token','Ticket code or QR token','scan'),f('location','Entry point',required=False)], submit_label='Check in'))
-                for t in db.rows("SELECT t.*,h.full_name FROM TICKETS t JOIN BOOKINGS b ON b.booking_id=t.booking_id JOIN TICKET_HOLDERS h ON h.ticket_id=t.ticket_id WHERE b.event_id=:e AND t.ticket_status IN ('VALID','USED') ORDER BY h.full_name",e=ident):
+                s.event_access(ident,'checkin'); forms.append(form('Check in a ticket','checkin',ident,[f('token','Scan ticket QR code','scan'),f('location','Entry point',required=False)], submit_label='Check in'))
+                for t in db.rows(
+                    """SELECT t.ticket_id, t.ticket_code, t.booking_id, t.ticket_status, h.full_name
+                       FROM CHECKINS c
+                       JOIN TICKETS t ON t.ticket_id=c.ticket_id
+                       JOIN BOOKINGS b ON b.booking_id=t.booking_id
+                       JOIN TICKET_HOLDERS h ON h.ticket_id=t.ticket_id
+                       WHERE b.event_id=:e AND c.checkin_status='SUCCESS'
+                       ORDER BY h.full_name, t.ticket_id""",
+                    e=ident,
+                ):
                     cards.append(card(t['full_name'],t['ticket_status'],labeled_fields(t,'ticket_id','ticket_code','booking_id')))
             elif name.startswith('admin') or name=='audit':
                 return self.admin_screen(name,ident,args)

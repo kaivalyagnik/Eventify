@@ -470,6 +470,31 @@ class _SchemaFormState extends State<SchemaForm> {
     if (type == 'bool') return CheckboxListTile(contentPadding: EdgeInsets.zero, title: Text(label), value: values[key] == true, onChanged: widget.enabled ? (v) => setState(() => values[key] = v ?? false) : null);
     if (type == 'multi') return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(label), for (final option in options) CheckboxListTile(title: Text(option['label'].toString()), value: (values[key] as List).contains(option['value'].toString()), onChanged: widget.enabled ? (selected) { setState(() { final list = List<String>.from(values[key]); selected == true ? list.add(option['value'].toString()) : list.remove(option['value'].toString()); values[key] = list; }); } : null)]);
     if (type == 'choice') return DropdownButtonFormField<String>(isExpanded: true, initialValue: options.any((o) => o['value'].toString() == values[key]) ? values[key] as String? : null, decoration: InputDecoration(labelText: label), items: [if (field['required'] != true) const DropdownMenuItem(value: '', child: Text('None')), for (final o in options) DropdownMenuItem(value: o['value'].toString(), enabled: o['enabled'] != false, child: Text(o['label'].toString(), overflow: TextOverflow.ellipsis))], onChanged: widget.enabled ? (v) => chooseOption(key, v) : null, validator: (v) => field['required'] == true && (v == null || v.isEmpty) ? 'Select an option.' : null);
+    if (type == 'scan') {
+      return FormField<String>(
+        validator: (token) => field['required'] == true && token == null ? 'Scan a ticket QR code.' : null,
+        builder: (state) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            OutlinedButton.icon(
+              icon: const Icon(Icons.qr_code_scanner),
+              label: Text(label),
+              onPressed: !widget.enabled ? null : () async {
+                final token = await Navigator.push<String>(context, MaterialPageRoute(builder: (_) => const ScanPage()));
+                if (!mounted || token == null) return;
+                values[key] = token;
+                state.didChange(token);
+                state.validate();
+              },
+            ),
+            if (state.hasError)
+              Text(state.errorText!, style: TextStyle(color: Theme.of(context).colorScheme.error))
+            else if (state.value != null)
+              const Text('QR code scanned'),
+          ],
+        ),
+      );
+    }
     final dateType = ['birthdate', 'datetime', 'readonly'].contains(type);
     return TextFormField(controller: controllers[key], enabled: widget.enabled, readOnly: dateType,
       obscureText: type == 'password' || type == 'card_cvv', maxLines: type == 'multiline' ? 4 : 1,
@@ -483,24 +508,13 @@ class _SchemaFormState extends State<SchemaForm> {
       decoration: InputDecoration(
         labelText: label,
         hintText: field['hint']?.toString(),
-        suffixIcon: type == 'scan'
+        suffixIcon: dateType && type != 'readonly'
             ? IconButton(
-                tooltip: 'Scan ticket',
-                icon: const Icon(Icons.qr_code_scanner),
-                onPressed: !widget.enabled ? null : () async {
-                  final token = await Navigator.push<String>(context, MaterialPageRoute(builder: (_) => const ScanPage()));
-                  if (mounted && token != null) {
-                    setState(() { values[key] = token; controllers[key]!.text = token; });
-                  }
-                },
+                tooltip: type == 'birthdate' ? 'Choose date of birth' : 'Choose date and time',
+                onPressed: widget.enabled ? () => chooseDate(field) : null,
+                icon: const Icon(Icons.calendar_month),
               )
-            : dateType && type != 'readonly'
-                ? IconButton(
-                    tooltip: type == 'birthdate' ? 'Choose date of birth' : 'Choose date and time',
-                    onPressed: widget.enabled ? () => chooseDate(field) : null,
-                    icon: const Icon(Icons.calendar_month),
-                  )
-                : null,
+            : null,
       ),
       onTap: dateType && type != 'readonly' ? () => chooseDate(field) : null,
       onChanged: (value) => values[key] = value,
@@ -610,7 +624,12 @@ class _ScanPageState extends State<ScanPage> {
   Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: const Text('Scan ticket')), body: MobileScanner(onDetect: (capture) {
     if (captured) return;
     for (final barcode in capture.barcodes) {
-      if (barcode.rawValue != null) { captured = true; Navigator.pop(context, barcode.rawValue); break; }
+      final token = barcode.rawValue;
+      if (barcode.format == BarcodeFormat.qrCode && token != null && token.isNotEmpty) {
+        captured = true;
+        Navigator.pop(context, token);
+        break;
+      }
     }
   }));
 }

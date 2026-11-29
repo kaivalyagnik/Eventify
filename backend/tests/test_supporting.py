@@ -146,25 +146,37 @@ class SupportingTests(unittest.TestCase):
 
     def test_ticket_pass_and_checkin_boundaries_and_duplicate(self):
         user,token,invite=self.member()
-        bid=self.reserve();self.pay(bid)
-        ticket=Service(self.db).tickets(bid)[0]
+        bid=self.reserve(2);self.pay(bid)
+        ticket, unchecked = Service(self.db).tickets(bid)
+        event_id = self.event['event_id']
+        before = self.screen('checkin', event_id, token).json
+        self.assertEqual(before['cards'], [])
+        self.assertEqual(before['forms'][0]['command'], 'checkin')
+        self.assertEqual(before['forms'][0]['fields'][0]['label'], 'Scan ticket QR code')
         self.assertEqual(self.screen('pass',ticket['ticket_id']).status_code,200)
         self.assertEqual(self.screen('pass',ticket['ticket_id'],self.other_token).status_code,403)
         data={'token':ticket['qr_token'],'location':'Main entrance'}
         self.action('checkin',self.event['event_id'],data,token,status=400)
         with patch('service.now',return_value=self.event['start_datetime']-timedelta(hours=2)):
+            self.action('checkin', event_id, {'token': ticket['ticket_code']}, token, status=400)
             self.action('checkin',self.event['event_id'],data,token)
             self.action('checkin',self.event['event_id'],data,token,status=400)
         self.assertEqual(len(self.db.all('CHECKINS')),1)
         self.assertEqual(self.db.all('CHECKINS')[0]['checked_in_by'],user['user_id'])
         self.assertEqual(self.db.get('TICKETS',ticket['ticket_id'])['ticket_status'],'USED')
+        checked_in, = self.screen('checkin', event_id, token).json['cards']
+        self.assertEqual(dict(checked_in['rows'])['Ticket ID'], str(ticket['ticket_id']))
+        self.assertEqual(self.db.get('TICKETS', unchecked['ticket_id'])['ticket_status'], 'VALID')
+        self.db.update('CHECKINS', self.db.all('CHECKINS')[0]['checkin_id'], {'checkin_status': 'REVERSED'})
+        self.connection.commit()
+        self.assertEqual(self.screen('checkin', event_id, token).json['cards'], [])
 
     def test_review_requires_attendance_end_and_valid_rating(self):
         bid=self.reserve();self.pay(bid)
         ticket=Service(self.db).tickets(bid)[0]
         self.assertEqual(self.screen('review',self.event['event_id']).status_code,400)
         with patch('service.now',return_value=self.event['start_datetime']):
-            self.action('checkin',self.event['event_id'],{'token':ticket['ticket_code']},self.orgtoken)
+            self.action('checkin',self.event['event_id'],{'token':ticket['qr_token']},self.orgtoken)
             self.action('review',self.event['event_id'],{'rating':5},status=400)
         end=self.event['end_datetime']+timedelta(seconds=1)
         with patch('service.now',return_value=end),patch('screens.now',return_value=end):

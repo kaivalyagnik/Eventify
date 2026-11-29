@@ -456,7 +456,7 @@ class Service:
             self.db.change(self.uid,'REFUNDS',ident,{'refund_status':'PROCESSING','failure_reason':None},'AUTOMATIC_REFUND_RETRIED')
         elif name=='checkin':
             event=self.event_access(ident,'checkin'); token=text(d.get('token'),128)
-            ticket=self.db.one('SELECT t.* FROM TICKETS t JOIN BOOKINGS b ON b.booking_id=t.booking_id WHERE b.event_id=:e AND (t.qr_token=:q OR t.ticket_code=:q)',e=ident,q=token)
+            ticket=self.db.one('SELECT t.* FROM TICKETS t JOIN BOOKINGS b ON b.booking_id=t.booking_id WHERE b.event_id=:e AND t.qr_token=:q',e=ident,q=token)
             require(ticket and ticket['ticket_status']=='VALID','Ticket is invalid, cancelled or already used.')
             require(event['event_status'] in ('PUBLISHED','ONGOING') and event['start_datetime']-timedelta(hours=2)<=now()<=event['end_datetime'],'Check-in is not open.')
             self.db.insert('CHECKINS',dict(ticket_id=ticket['ticket_id'],checked_in_by=self.uid,checkin_datetime=now(),checkin_status='SUCCESS',checkin_location=text(d.get('location'),200,False),notes=None))

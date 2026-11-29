@@ -6,6 +6,32 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  testWidgets('Check-in requires a QR scan and exposes no editable ticket field', (tester) async {
+    var submissions = 0;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(
+      body: SchemaForm(
+        api: Api(client: MockClient((_) async => http.Response('{}', 200))),
+        schema: {
+          'title': 'Check in a ticket',
+          'submit_label': 'Check in',
+          'fields': [
+            {'key': 'token', 'label': 'Scan ticket QR code', 'type': 'scan', 'required': true},
+            {'key': 'location', 'label': 'Entry point', 'type': 'text', 'required': false},
+          ],
+        },
+        onSubmit: (_) async { submissions++; },
+      ),
+    )));
+
+    expect(find.widgetWithText(OutlinedButton, 'Scan ticket QR code'), findsOneWidget);
+    expect(find.byType(TextFormField), findsOneWidget);
+    expect(find.widgetWithText(TextFormField, 'Entry point'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Check in'));
+    await tester.pump();
+    expect(find.text('Scan a ticket QR code.'), findsOneWidget);
+    expect(submissions, 0);
+  });
+
   testWidgets('Admin navigation shows the control center and hides attendee sections', (tester) async {
     final api = Api(client: MockClient((_) async => http.Response(jsonEncode({
       'title': 'Discover events',
