@@ -261,15 +261,30 @@ class Screens:
                 organization=db.get('ORGANIZERS',uid)
                 cards.append(card('Organizer verification',organization['verification_status']+' - Admin verification is required before submitting events.'))
                 cards.append(policy_card('Hosting and booking policy',HOSTING_POLICY,HOSTING_NOTE))
-                for e in db.rows("SELECT e.* FROM EVENTS e WHERE e.organizer_id=:u OR EXISTS (SELECT 1 FROM CO_ORGANIZERS c WHERE c.event_id=e.event_id AND c.organizer_id=:u AND c.invitation_status='ACCEPTED') ORDER BY e.start_datetime",u=uid): cards.append(card(e['event_title'],e['event_status'],actions=[nav('Manage','manage',e['event_id']),nav('Browse','event',e['event_id'])],image=self.event_image(e)))
+                for e in db.rows(
+                    """SELECT e.* FROM EVENTS e
+                       WHERE (e.organizer_id=:u OR EXISTS (
+                           SELECT 1 FROM CO_ORGANIZERS c WHERE c.event_id=e.event_id
+                           AND c.organizer_id=:u AND c.invitation_status='ACCEPTED'
+                       )) AND NOT EXISTS (
+                           SELECT 1 FROM AUDIT_LOGS a WHERE a.entity_type='EVENTS'
+                           AND a.entity_id=e.event_id AND a.actor_user_id=:u
+                           AND a.action_type='EVENT_REMOVED_FROM_WORKSPACE'
+                       )
+                       ORDER BY e.start_datetime""", u=uid,
+                ):
+                    buttons = [nav('Manage','manage',e['event_id']),nav('Browse','event',e['event_id'])]
+                    if e['organizer_id'] == uid:
+                        buttons.append(act('Delete from workspace', 'remove-workspace-event', e['event_id']))
+                    cards.append(card(e['event_title'],e['event_status'],actions=buttons,image=self.event_image(e)))
             elif name=='manage':
                 e, grants = s.event_workspace(ident)
                 result['title'] = e['event_title']
                 cards.append(card('Event status',e['event_status'],labeled_fields(e,'event_id')+[['Review feedback',e['rejection_reason'] or 'No rejection feedback']]))
-                if 'edit' in grants: actions.append(nav('Edit event','event-editor',ident))
+                if 'edit' in grants and e['event_status'] != 'CANCELLED': actions.append(nav('Edit event','event-editor',ident))
                 if 'tickets' in grants: actions.append(nav('Tickets and discounts','inventory',ident))
                 if 'team' in grants: actions.append(nav('Team','team',ident))
-                if 'checkin' in grants: actions.append(nav('Check-in','checkin',ident))
+                if 'checkin' in grants and e['event_status'] != 'CANCELLED': actions.append(nav('Check-in','checkin',ident))
                 if 'edit' not in grants: return result
                 if e['event_status'] in ('DRAFT','REJECTED'): actions.append(act('Submit for approval','submit-event',ident))
                 if e['event_status']=='PUBLISHED' or (e['event_status']=='POSTPONED' and e['reviewed_at']):
@@ -291,12 +306,18 @@ class Screens:
             elif name in ('event-editor','tier-editor','discount-editor','venue-editor','category-editor'):
                 return self.editor(name,ident,args)
             elif name=='inventory':
-                e=s.event_access(ident,'tickets'); actions.extend([nav('Add ticket type','tier-editor',None,event_id=ident),nav('Create offer','discount-editor',None,event_id=ident)])
+                e = s.event_access(ident, 'tickets')
+                editable = e['event_status'] != 'CANCELLED'
+                if editable:
+                    actions.extend([nav('Add ticket type','tier-editor',None,event_id=ident),nav('Create offer','discount-editor',None,event_id=ident)])
                 for t in s.types(ident):
-                    cards.append(card(t['ticket_type_name'],'INR '+str(t['price']),labeled_fields(t,'ticket_type_id')+[['Available',str(s.available(t['ticket_type_id']))]], [nav('Edit','tier-editor',t['ticket_type_id'],event_id=ident)]))
+                    cards.append(card(t['ticket_type_name'],'INR '+str(t['price']),labeled_fields(t,'ticket_type_id')+[['Available',str(s.available(t['ticket_type_id']))]], [nav('Edit','tier-editor',t['ticket_type_id'],event_id=ident)] if editable else []))
                 for d in db.rows('SELECT * FROM DISCOUNT_CODES WHERE event_id=:e OR (event_id IS NULL AND created_by_organizer_id=:u)',e=ident,u=uid):
+                    buttons = [nav('Edit','discount-editor',d['discount_code_id'],event_id=ident)] if editable else []
+                    if editable and d['is_active']:
+                        buttons.append(act('Remove discount','remove-discount',d['discount_code_id']))
                     cards.append(card('Discount offer','Active' if d['is_active'] else 'Inactive',
-                                      [['Discount code',d['code']]]+labeled_fields(d,'discount_code_id')+[['Minimum booking','INR '+str(d['minimum_booking_amount'])],['Uses',str(d['usage_count'])]], [nav('Edit','discount-editor',d['discount_code_id'],event_id=ident)]+([act('Remove discount','remove-discount',d['discount_code_id'])] if d['is_active'] else [])))
+                                      [['Discount code',d['code']]]+labeled_fields(d,'discount_code_id')+[['Minimum booking','INR '+str(d['minimum_booking_amount'])],['Uses',str(d['usage_count'])]], buttons))
             elif name=='venues':
                 require(db.get('ORGANIZERS',uid) or db.get('ADMINS',uid),'Organizer access required.',403); actions.append(nav('Add venue','venue-editor'))
                 for v in db.all('VENUES'): cards.append(card(v['venue_name'],v['address']+', '+v['city'],labeled_fields(v,'venue_id')+[['Capacity',str(v['capacity'])]], [nav('Edit','venue-editor',v['venue_id'])] if db.get('ADMINS',uid) else []))
@@ -305,7 +326,9 @@ class Screens:
                 if is_owner: forms.append(form('Invite registered organizer','invite',ident,[f('email','Email','email'),f('assigned_role','Role',value='Event manager')]+[f(k,k.title(),'bool',False) for k in ('edit','tickets','checkin','team')], submit_label='Send invitation'))
                 for c in db.rows('SELECT * FROM CO_ORGANIZERS WHERE event_id=:e',e=ident): cards.append(card(db.get('USERS',c['organizer_id'])['full_name'],c['assigned_role']+' · '+c['invitation_status'],pairs(c['permissions'] or {}),[act('Revoke access','revoke-invite',c['co_organizer_id'])] if is_owner and c['invitation_status']!='REVOKED' else []))
             elif name=='checkin':
-                s.event_access(ident,'checkin'); forms.append(form('Check in a ticket','checkin',ident,[f('token','Scan ticket QR code','scan'),f('location','Entry point',required=False)], submit_label='Check in'))
+                e = s.event_access(ident, 'checkin')
+                if e['event_status'] != 'CANCELLED':
+                    forms.append(form('Check in a ticket','checkin',ident,[f('token','Scan ticket QR code','scan'),f('location','Entry point',required=False)], submit_label='Check in'))
                 for t in db.rows(
                     """SELECT t.ticket_id, t.ticket_code, t.booking_id, t.ticket_status, h.full_name
                        FROM CHECKINS c
@@ -328,6 +351,7 @@ class Screens:
         if name=='event-editor':
             require(db.get('ORGANIZERS',uid),'Organizer account required.',403)
             old=s.event_access(ident) if ident else {}
+            require(old.get('event_status') != 'CANCELLED', 'Cancelled events cannot be edited.')
             categories=[(c['category_id'],c['category_name']) for c in db.all('CATEGORIES') if c['is_active']]
             venues=[(v['venue_id'],v['venue_name']+' · '+v['city']) for v in db.all('VENUES')]
             fields=[f('event_title','Event title',value=old.get('event_title')),f('description','Description','multiline',old.get('description')),
@@ -340,6 +364,7 @@ class Screens:
             if not categories: result['cards'].append(card('No active categories','Ask an administrator to add or activate an event category.'))
         elif name in ('tier-editor','discount-editor'):
             eid=integer(args.get('event_id')); event=s.event_access(eid,'tickets'); payload={'event_id':eid}
+            require(event['event_status'] != 'CANCELLED', 'Cancelled events cannot be edited.')
             if name=='tier-editor':
                 old=db.get('TICKET_TYPES',ident) if ident else {}; require(not old or old['event_id']==eid,'Wrong event.',403)
                 fields=[f('ticket_type_name','Ticket type name',value=old.get('ticket_type_name')),f('description','Description','multiline',old.get('description'),False),f('price','Price (INR)','number',old.get('price',0)),f('total_quantity','Total allocation','number',old.get('total_quantity',1)),f('max_per_booking','Maximum per booking','number',old.get('max_per_booking',1)),f('sales_start_datetime','Sales start · IST','datetime',old.get('sales_start_datetime',event['booking_start_datetime'])),f('sales_end_datetime','Sales end · IST','datetime',old.get('sales_end_datetime',event['booking_end_datetime'])),f('is_active','Active','bool',bool(old.get('is_active',1)))]; command='save-tier'

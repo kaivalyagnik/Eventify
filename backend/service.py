@@ -347,6 +347,16 @@ class Service:
             self.db.change(self.uid,'USERS',self.uid,dict(full_name=text(d.get('full_name'),150),phone_number=text(d.get('phone_number'),20,False),updated_at=now()),'PROFILE_UPDATED')
             self.db.change(self.uid,'ATTENDEES',self.uid,dict(date_of_birth=born,preferences=preferences),'PROFILE_UPDATED')
         elif name=='save-event': return {'event_id':self.save_event(ident,d)['event_id']}
+        elif name=='remove-workspace-event':
+            self.event_access(ident, owner=True)
+            removed = self.db.one(
+                """SELECT audit_log_id FROM AUDIT_LOGS WHERE entity_type='EVENTS'
+                   AND entity_id=:event_id AND actor_user_id=:user_id
+                   AND action_type='EVENT_REMOVED_FROM_WORKSPACE' FETCH FIRST 1 ROW ONLY""",
+                event_id=ident, user_id=self.uid,
+            )
+            if not removed:
+                self.db.audit(self.uid, 'EVENT_REMOVED_FROM_WORKSPACE', 'EVENTS', ident)
         elif name=='save-tier': self.save_tier(integer(d.get('event_id')),ident,d)
         elif name=='save-discount': self.save_discount(integer(d.get('event_id')),ident,d)
         elif name=='apply-discount': self.apply_discount(ident,d.get('code',''))
@@ -436,7 +446,9 @@ class Service:
         elif name=='remove-discount':
             discount=self.db.get('DISCOUNT_CODES',ident); require(discount,'Offer unavailable.')
             if discount['event_id'] is None: require(discount['created_by_organizer_id']==self.uid,'Owner access required.',403)
-            else: self.event_access(discount['event_id'],'tickets')
+            else:
+                event = self.event_access(discount['event_id'],'tickets')
+                require(event['event_status'] != 'CANCELLED', 'Cancelled events cannot be edited.')
             self.db.change(self.uid,'DISCOUNT_CODES',ident,{'is_active':0},'DISCOUNT_REMOVED')
         elif name=='moderate-discount':
             self.admin(); discount=self.db.get('DISCOUNT_CODES',ident); require(discount,'Offer unavailable.')

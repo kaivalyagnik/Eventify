@@ -203,6 +203,42 @@ class OrganizerTests(unittest.TestCase):
         self.connection.commit()
         self.action('save-event',self.event['event_id'],self.event_data(),self.orgtoken,status=400)
 
+    def test_cancelled_event_controls_are_hidden_and_workspace_removal_preserves_refunds(self):
+        eid = self.event['event_id']
+        headers = {'Authorization': 'Bearer '+self.orgtoken}
+        bid = self.reserve()
+        self.pay(bid)
+        self.action('event-status', eid, {'decision':'Cancel', 'reason':'Venue unavailable'}, self.orgtoken)
+
+        manage = self.client.get(f'/api/screens/manage?id={eid}', headers=headers).json
+        self.assertFalse({'event-editor', 'checkin'} & {action.get('screen') for action in manage['actions']})
+        self.assertEqual(self.client.get(f'/api/screens/event-editor?id={eid}', headers=headers).status_code, 400)
+        self.assertEqual(self.client.get(f'/api/screens/checkin?id={eid}', headers=headers).json['forms'], [])
+        inventory = self.client.get(f'/api/screens/inventory?id={eid}', headers=headers).json
+        self.assertEqual(inventory['actions'], [])
+        self.assertTrue(all(not card['actions'] for card in inventory['cards']))
+
+        def workspace_actions():
+            cards = self.client.get('/api/screens/organizer', headers=headers).json['cards']
+            return [action for card in cards for action in card['actions'] if action['id'] == eid]
+
+        self.assertTrue(any(action.get('command') == 'remove-workspace-event' for action in workspace_actions()))
+        self.action('remove-workspace-event', eid, token=self.other_token, status=403)
+        for _ in range(2):
+            self.action('remove-workspace-event', eid, token=self.orgtoken)
+        self.assertEqual(workspace_actions(), [])
+        self.assertEqual(self.db.get('EVENTS', eid)['event_status'], 'CANCELLED')
+        self.assertEqual(self.db.get('BOOKINGS', bid)['booking_status'], 'REFUNDED')
+        self.assertEqual(self.db.all('REFUNDS')[0]['refund_status'], 'COMPLETED')
+        self.assertEqual(sum(row['action_type'] == 'EVENT_REMOVED_FROM_WORKSPACE'
+                             for row in self.db.all('AUDIT_LOGS')), 1)
+
+    def test_removing_published_event_from_workspace_keeps_it_in_discover(self):
+        eid = self.event['event_id']
+        self.action('remove-workspace-event', eid, token=self.orgtoken)
+        public = self.client.get('/api/screens/discover').json
+        self.assertTrue(any(action['id'] == eid for card in public['cards'] for action in card['actions']))
+
     def test_admin_rechecks_tickets_and_capacity_at_approval(self):
         self.db.update('EVENTS',self.event['event_id'],{'event_status':'DRAFT'})
         self.connection.commit()

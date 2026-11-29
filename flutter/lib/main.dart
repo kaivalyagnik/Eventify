@@ -157,11 +157,12 @@ class _EventifyHomeState extends State<EventifyHome> {
       return;
     }
     final command = action['command'].toString();
-    if (['cancel-unpaid', 'cancel-tickets', 'event-status', 'remove-discount', 'revoke-invite', 'user-status'].contains(command)) {
+    if (['cancel-unpaid', 'cancel-tickets', 'event-status', 'remove-discount', 'remove-workspace-event', 'revoke-invite', 'user-status'].contains(command)) {
       final prompt = switch ((command, action['data']?['decision'])) {
         ('event-status', 'Postpone') => 'Publish the new schedule and notify affected attendees?',
         ('event-status', 'Cancel') => 'Cancel this event?',
         ('cancel-tickets', _) => 'Cancel the selected tickets under the published refund policy?',
+        ('remove-workspace-event', _) => 'Remove this event from your workspace? Its event status and bookings will stay as they are.',
         _ => 'Continue with this action?',
       };
       final yes = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('Confirm action'), content: Text(prompt), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Go back')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Confirm'))]));
@@ -185,7 +186,7 @@ class _EventifyHomeState extends State<EventifyHome> {
         await load();
         return;
       }
-      message('Saved.');
+      message(command == 'remove-workspace-event' ? 'Event removed from your workspace.' : 'Saved.');
       await load(quiet: place.name == 'booking');
     } catch (e) {
       message(e);
