@@ -116,6 +116,44 @@ class OrganizerTests(unittest.TestCase):
         self.assertEqual(len(response.json['cards']),1)
         self.assertEqual(self.db.get('EVENTS',event_id)['event_status'],'PUBLISHED')
 
+    def test_venue_conflict_blocks_creation_but_allows_adjacent_times_and_other_venues(self):
+        start = self.event['start_datetime'] + timedelta(minutes=30)
+        end = self.event['end_datetime'] + timedelta(minutes=30)
+        overlap = self.event_data(start_datetime=start.isoformat()+'Z', end_datetime=end.isoformat()+'Z')
+        self.action('save-event', data=overlap, token=self.orgtoken, status=409)
+        self.assertEqual(len(self.db.all('EVENTS')), 1)
+
+        self.action('save-event', data={**overlap, 'start_datetime': self.event['end_datetime'].isoformat()+'Z'},
+                    token=self.orgtoken)
+        self.action('save-venue', data={'venue_name':'Other Hall','address':'Main Road','city':'Ahmedabad',
+                                       'state':'Gujarat','capacity':20}, token=self.orgtoken)
+        venue = self.db.all('VENUES')[-1]
+        self.action('save-event', data={**overlap, 'venue_id': venue['venue_id']}, token=self.orgtoken)
+
+    def test_venue_conflict_is_rechecked_on_approval_and_postponement(self):
+        schedule = self.event_data()
+        event_ids = []
+        for title in ('First review', 'Second review'):
+            eid = self.action('save-event', data={**schedule, 'event_title': title}, token=self.orgtoken)['event_id']
+            self.action('save-tier', data=self.tier_data(self.db.get('EVENTS', eid)), token=self.orgtoken)
+            self.action('submit-event', eid, token=self.orgtoken)
+            event_ids.append(eid)
+
+        first, second = event_ids
+        self.action('moderate-event', first, {'decision':'Approve'}, self.admin_token)
+        self.action('moderate-event', second, {'decision':'Approve'}, self.admin_token, status=409)
+        self.assertEqual(self.db.get('EVENTS', second)['event_status'], 'PENDING_APPROVAL')
+
+        original_id = self.event['event_id']
+        original_event = self.db.get('EVENTS', original_id)
+        original_tier = self.db.get('TICKET_TYPES', self.tier['ticket_type_id'])
+        self.action('event-status', original_id, {
+            'decision':'Postpone', 'reason':'Venue conflict check',
+            'start_datetime':schedule['start_datetime'], 'end_datetime':schedule['end_datetime'],
+        }, self.orgtoken, status=409)
+        self.assertEqual(self.db.get('EVENTS', original_id), original_event)
+        self.assertEqual(self.db.get('TICKET_TYPES', self.tier['ticket_type_id']), original_tier)
+
     def test_approval_allows_opening_passed_while_reviewing(self):
         self.db.update('EVENTS',self.event['event_id'],{'event_status':'DRAFT'})
         self.connection.commit()

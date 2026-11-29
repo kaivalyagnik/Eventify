@@ -231,6 +231,18 @@ class Service:
             status='PARTIALLY_REFUNDED' if any(t['ticket_status']=='REFUNDED' for t in self.tickets(bid)) else 'CANCELLED'
             self.db.update('BOOKINGS',bid,{'booking_status':status})
         self.db.notice(self.uid,event['event_id'],'Cancellation recorded','Your eligible refund requests are available in your booking.')
+    def require_available_venue(self, venue_id, start, end, event_id=None):
+        conflict = self.db.one(
+            """SELECT event_id FROM EVENTS
+               WHERE venue_id=:venue_id
+                 AND event_status IN ('PUBLISHED','ONGOING')
+                 AND start_datetime<:ends AND end_datetime>:starts
+                 AND (:event_id IS NULL OR event_id<>:event_id)
+               FETCH FIRST 1 ROW ONLY""",
+            venue_id=venue_id, starts=start, ends=end, event_id=event_id,
+        )
+        require(not conflict, 'This venue is already booked for an overlapping event. Choose another venue or time.', 409)
+
     def save_event(self,ident,d):
         self.auth(); org=self.db.get('ORGANIZERS',self.uid)
         require(org,'Organizer account required.',403)
@@ -247,6 +259,7 @@ class Service:
             require(start>now(),'Past events cannot be edited.')
         else:
             opening,closing=schedule(category['category_name'],start,end,opens)
+        self.require_available_venue(venue['venue_id'], start, end, ident)
         require(not before or not self.db.one("SELECT t.ticket_id FROM TICKETS t JOIN BOOKINGS b ON b.booking_id=t.booking_id WHERE b.event_id=:e AND t.ticket_status IN ('VALID','USED') FETCH FIRST 1 ROW ONLY",e=ident) or preserved or before['event_status']=='POSTPONED','Use postponement for a sold event’s schedule.')
         if before:
             require(sum(t['total_quantity'] for t in self.types(ident))<=venue['capacity'],'Venue capacity is below ticket allocations.')
@@ -259,6 +272,7 @@ class Service:
         require(category and category['is_active']==1,'Choose an active category before submission.')
         opening,closing=schedule(category['category_name'],event['start_datetime'],event['end_datetime'],event['booking_start_datetime'],existing=True)
         require(event['booking_end_datetime']==closing and closing>now(),'Booking must close 24 hours before the event and remain open in the future.')
+        self.require_available_venue(event['venue_id'], event['start_datetime'], event['end_datetime'], event['event_id'])
         tiers=self.types(event['event_id'])
         require(any(t['is_active'] for t in tiers),'Create at least one active ticket type first.')
         venue=self.db.get('VENUES',event['venue_id'])
