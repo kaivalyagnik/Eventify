@@ -9,14 +9,14 @@ Keep Oracle running. Database settings are in `backend/.env`; keep credentials p
 In a terminal opened in `C:\Eventify\backend`:
 
 ```powershell
-python -m flask --app app:create_app run --host 127.0.0.1 --port 5005 --reload
+python -m flask --app app:create_app run --host 127.0.0.1 --port 5020 --reload
 ```
 
-Open http://127.0.0.1:5005/ and keep the terminal open. The development server reloads Python changes; its interactive debugger is disabled. If the port is occupied, check the existing server's revision or stop its terminal with Ctrl+C before starting another. Browser refresh does not restart an old backend.
+Open http://127.0.0.1:5020/ and keep the terminal open. The development server reloads Python changes; its interactive debugger is disabled. If the port is occupied, check the existing server's revision or stop its terminal with Ctrl+C before starting another. Browser refresh does not restart an old backend.
 
-Check http://127.0.0.1:5005/api/health for revision `checkout-v1` and http://127.0.0.1:5005/api/ready for database readiness. Earlier ports 5000-5004 may serve older code.
+Check http://127.0.0.1:5020/api/health for revision `checkout-v1` and http://127.0.0.1:5020/api/ready for database readiness. Use the same port for the browser and Postman.
 
-If an older Flask process is still serving port 5005, stop it in its original terminal. You can also start the updated server on a different port:
+If a Flask process is already serving port 5020, stop it in its original terminal or start the updated server on a different port. For example, use port 5015.
 
 ```powershell
 python -m flask --app app:create_app run --host 127.0.0.1 --port 5015

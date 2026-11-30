@@ -1,142 +1,81 @@
-# Current browser delivery
+# Eventify backend
 
-Use [RUN_BROWSER.md](../RUN_BROWSER.md) for current port 5005 startup, rebuild, testing and troubleshooting instructions. Earlier phase notes below are historical. Android/iOS configuration is excluded.
+The Flask backend serves Flutter Web, exposes the Eventify API, and uses Oracle for application state. For installation and browser startup, see the [project README](../README.md#run-locally-with-powershell).
 
-# Eventify backend setup
+## Configuration and commands
 
-## Current local setup
+Run backend commands from `C:\Eventify\backend`. Install Python dependencies from [requirements.txt](requirements.txt).
 
-The configured Oracle account connects successfully to Oracle 23.26.2.0.0. The Eventify schema is already initialized. Do not run init-db again for this schema. The browser build is available under ../flutter/build/web. Database credentials stay in .env, which is excluded from version control; never put them in Flutter or chat.
+| Setting | Purpose |
+| --- | --- |
+| `ORACLE_USER` | Dedicated database account that owns the Eventify schema. App accounts are managed separately. |
+| `ORACLE_PASSWORD` | Password for the database account. Keep it in the local environment or gitignored `.env`. |
+| `ORACLE_DSN` | Oracle connection string. The local default is `localhost:1521/FREEPDB1`. |
 
-All commands below run from this backend folder unless stated otherwise.
+Environment variables override `.env`. Copy [.env.example](.env.example) when configuring a new checkout. Use a dedicated schema user with permission to connect, create its application objects during setup, and use its assigned tablespace.
 
-## Dependencies
+| Command | Use |
+| --- | --- |
+| `python check_connection.py` | Read-only connection and schema check. |
+| `python -m flask --app app:create_app init-db` | Initializes an empty dedicated schema with [core tables](../database/001_core.sql), [extensions](../database/002_extensions.sql), and initial categories. The command refuses a schema that already contains objects. |
+| `python -m flask --app app:create_app create-admin` | Prompts for the new administrator's email, name, and password. |
+| `python -m flask --app app:create_app run --host 127.0.0.1 --port 5020` | Starts the local development server for the API and built Flutter Web app. |
+| `python -m flask --app app:create_app tick` | Runs one cycle of reservation, waitlist, payment, refund, and event-status processing. |
+| `python worker.py` | Runs processing continuously at approximately ten-second intervals. |
 
-Python 3.10 is the tested local version. Install dependencies in your chosen Python environment:
+## API reference
 
-```powershell
-python -m pip install -r requirements.txt
+Set the Postman environment variable `base_url` to `http://127.0.0.1:5020`. Append the paths below to `{{base_url}}`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/health` | Checks Flask without connecting to Oracle. |
+| GET | `/api/ready` | Checks database access and basic schema objects. |
+| POST | `/api/auth/register` | Registers an attendee or organizer and returns a session. |
+| POST | `/api/auth/login` | Signs in and returns the bearer token and account roles. |
+| POST | `/api/auth/logout` | Revokes the session for the supplied bearer token. |
+| GET | `/api/screens/<name>` | Returns screen JSON. Some screens accept a record `id` or filters in the query string. |
+| POST | `/api/schedule` | Previews booking dates for `category_id`, `start_datetime`, and `end_datetime`. Dates include a timezone offset or `Z`. |
+| POST | `/api/actions/<name>` | Dispatches a workflow command with an optional record `id` and a `data` object. |
+| GET | `/api/calendar/<booking_id>` | Exports an `.ics` file for an eligible confirmed booking. |
+
+Flask also serves the built app at `/` and bundled cover images at `/media/events/<filename>`. In [app.py](app.py), search for `@app.get` and `@app.post` to find the routes. Screen definitions are in [screens.py](screens.py). Commands and permission checks are in [service.py](service.py), with direct handling in `app.py` for confirmation, test payments, password changes, and event status updates.
+
+### Postman walkthrough
+
+1. Send `POST /api/auth/login` with a raw JSON object containing `email` and `password`. Add `"admin": true` for an admin account. Save the response's `token` as a private Postman variable. Under **Authorization**, select **Bearer Token** for protected calls.
+2. Send `GET /api/screens/discover`, then open `GET /api/screens/event?id={{event_id}}` for a bookable event. Obtain a ticket type ID from the event screen.
+3. Send `POST /api/actions/reserve` with the JSON below. Use numeric values for the ID variables.
+
+```json
+{
+  "id": null,
+  "data": {
+    "event_id": {{event_id}},
+    "items": [{"ticket_type_id": {{ticket_type_id}}, "quantity": 1}]
+  }
+}
 ```
 
-The minimum python-oracledb version is 26.0.1 because this backend uses its Decimal-fetching configuration. The tested installation uses Flask 3.0.3 and python-oracledb 26.0.1. Requirements allow compatible versions within the declared ranges; they are not a fully pinned deployment lock.
+4. Save `result.booking_id` as `booking_id`. While the reservation is active, send `POST /api/actions/accept-policy` with `{"id": {{booking_id}}, "data": {"agree": true}}`.
+5. Send `POST /api/actions/confirm-booking` with `{"id": {{booking_id}}, "data": {"request_key": "{{request_key}}", "payment_method": "upi"}}`. Use a fresh request key for a new confirmation and reuse it when repeating the same request. The local flow accepts `upi` or `card`. View the result with `GET /api/screens/booking?id={{booking_id}}`.
+6. To cancel an eligible paid ticket, send `POST /api/actions/cancel-tickets` with the booking ID as `id` and `ticket_ids` and `reason` in `data`. View the booking again to see the result. With an admin token, `GET /api/screens/admin-refunds` shows the reviewable refunds and their forms.
 
-## Configuration
+The screen response describes available actions at the current workflow stage. For example, an event editor form contains the command, record ID, and field keys for `save-event`. Successful action responses use `{"ok": true, "result": {...}}`. Errors use `{"error": "..."}`. A protected request with a missing or invalid session normally returns `401`. A signed-in request denied by a permission check can return `403`.
 
-For a new environment only, copy .env.example to .env and fill in the three values locally. ORACLE_USER is a dedicated application database user, not an Eventify login. ORACLE_DSN defaults to localhost:1521/FREEPDB1. Environment variables override .env; restart Flask after changes. Values with spaces or equals signs are supported. Surrounding matching quotes are optional. Do not add trailing inline comments to credential values.
+## Request processing
 
-Never configure the application with SYS, SYSTEM or another privileged administrator account. A fresh dedicated schema needs permission to connect, create its own tables and sequence, and sufficient tablespace quota. Have the database administrator provision those permissions if necessary.
+`app.py` acquires a connection from the Oracle pool and locks the `APP_LOCK` row for application transactions. This serializes competing workflows such as ticket reservations. It resolves session identity using the hash of the supplied bearer token. Then the screen or service layer reads and writes records through [store.py](store.py). The transaction commits on success and rolls back when an exception occurs. Shared validation and financial arithmetic use [rules.py](rules.py). Screen and action routes also run housekeeping, so screen requests can advance records that are already due for processing.
 
-## Verify the existing schema
+## Checks and preview data
 
 ```powershell
+python -m unittest discover -s tests -q
 python check_connection.py
 ```
 
-This read-only command checks authentication, all table and column names declared in the supplied SQL files, named constraints (enabled and validated), sequence presence and the application lock row. Missing items cause a nonzero exit status. It does not certify every column type, constraint expression, index, privilege or concurrent transaction scenario. It does not consume sequence values or modify data.
+The unit tests use an in-memory SQLite adapter that translates the Oracle SQL patterns needed by the suite. `check_connection.py` checks the configured Oracle connection, expected schema objects, and application lock row.
 
-## Initialize a new empty schema only
-
-```powershell
-python -m flask --app app:create_app init-db
-```
-
-This runs 001_core.sql then 002_extensions.sql and inserts the five event categories. It now refuses to run if the schema already has objects. It is not an upgrade or reset command. Oracle schema statements can commit independently: if initialization fails partway through, do not rerun it blindly or delete existing tables. Inspect the error and partial schema first. No migration or destructive reset is needed for the current Phase 2 changes.
-
-## Create the initial app administrator
-
-If no app administrator has been created:
-
-```powershell
-python -m flask --app app:create_app create-admin
-```
-
-Enter email, name and an 8–128 character password at the prompts. Password input is hidden. Use the separate Admin login in the app. Public registration accepts only attendee or organizer roles; it cannot create an admin. Database and app credentials are separate.
-
-## Run locally in the browser
-
-```powershell
-python -m flask --app app:create_app run --host 127.0.0.1 --port 5001
-```
-
-Keep that terminal open and visit http://127.0.0.1:5001/. Stop and restart an existing server after Python changes; this command does not enable automatic reload. Use Ctrl+C in its terminal to stop it.
-
-- /api/health: Flask process is responding; no database check.
-- /api/ready: database connection and basic application tables/lock are accessible; no records changed.
-- /api/screens/discover: actual discovery workflow. It can perform housekeeping, such as expiring reservations, so it is not a strictly read-only database diagnostic.
-
-The existing browser build uses /api at the same origin. Rebuild Flutter only when Dart/web source changes. No Android, Java or iOS setup is required for this mode.
-
-## Background processing
-
-For expiration, waitlist and test payment/refund processing even when no one is browsing, run in a separate terminal:
-
-```powershell
-python worker.py
-```
-
-This updates application records every ten seconds. Stop it with Ctrl+C. No payment gateway or real money transfer is involved. The application lock serializes updates; a missing lock row now stops processing instead of silently allowing unlocked changes.
-
-## Checks and security scope
-
-```powershell
-python -m unittest discover -s tests -v
-```
-
-Automated workflow tests use an isolated SQLite adapter. Live Phase 2 checks were read-only. Eventify uses server-side sessions. Flask issues a random opaque bearer token and checks its hash, expiry, and account status in Oracle on each authenticated request. Sessions expire after eight hours. Logout revokes the current session, and password changes and account suspension revoke all sessions for that account. Flutter keeps the token in memory, so refreshing the browser requires signing in again. API responses use Cache-Control: no-store.
-
-Authorization runs in Flask. Guests can browse public events. Attendees can access their own bookings, passes, receipts, and calendar exports. Event owners can manage their events and team membership. Accepted co-organizers receive only the permissions granted for that event: edit, tickets, check-in, or team. Administrators can use moderation and booking review screens. Reviewing another user's booking grants access to its status and payment information. The user's pass and exports require ownership.
-
-This is a local development foundation, not a public production deployment. Internet deployment still needs HTTPS, production hosting, persistent abuse/rate controls, monitoring and a complete concurrency/security review. No live accounts were created or changed by the Phase 2 tests.
-
-## Browsing and account behavior
-
-Guests can browse published events and their details. Saving, joining a waitlist and checkout require login. Saved events, waitlists and profiles are scoped to the authenticated account; IDs supplied by a client cannot choose another profile to update. Search and city filters remain temporary UI state and are cleared when switching from guest mode to an account or signing out. They are not persisted to Oracle.
-
-Date of birth is optional under the existing schema. When supplied it must be a valid date, on or after 01/01/1900 (matching the existing picker), and at least 18 years before today's date in India. Future dates and underage birthdays are rejected by the server. Date display remains dd/mm/yyyy. Updating reminders preserves other stored preferences.
-
-Attendees cannot enter organizer or admin workspaces. Organizers and admins retain public browsing access. Full organizer publishing and booking lifecycle validation continues in the subsequent phases.
-
-## Organizer workflow (Phase 4)
-
-1. Create an Organizer account and sign in. The organizer workspace shows its verification status.
-2. Open Venues and add the venue's name, address, city, state and capacity. That city becomes available in the Discover city dropdown.
-3. Ask the app administrator to verify the organizer through Admin control center > Organizers.
-4. Create an event with an active category and venue. Booking opening is calculated from the category's ideal window, or the earliest future time when the ideal opening has already passed. The category minimum must still be satisfied. Closing is always 24 hours before the event starts.
-5. Open the event's Tickets and discounts screen and add at least one active ticket type. Total allocations cannot exceed venue capacity; sales dates must fit within the event booking window.
-6. Submit for approval. The admin reviews it in Admin control center > Events. Published events that have not ended appear in Discover; drafts and pending events do not.
-
-Admin approval may occur after the previously saved opening time without forcing that historical date into the future. Both submission and approval recheck category activity, capacity, active ticket types and sales windows. If the event is rescheduled, update affected ticket windows before resubmitting. Rejected-event feedback is visible in the management screen; saving corrections clears the old rejection/review fields and returns it to draft.
-
-Cancelled, completed and ongoing events cannot be reopened by editing their details or ticket tiers. Organizers cannot book their own event; they can book other organizers' eligible events. Ticket allocation cannot be reduced below sold, reserved or offered inventory.
-
-Venues are shared records in the normalized schema and have no organizer-owner column. Organizers can create/select venues; editing existing shared venues remains admin-only. Admin edits preserve stored coordinates and cannot reduce capacity below existing allocations. No schema migration or fabricated live events were added in Phase 4.
-
-## Sample records for local previews
-
-The preview dataset has been loaded into the configured Oracle schema. It includes ten cities, eighteen events across lifecycle states, thirty-six ticket types, fourteen bookings, test payments, refund review examples, offers, saved events, waitlists, notifications, a review, check-ins and team invitations. Eleven published upcoming events are visible in Discover at insertion time. Other events populate organizer/admin/history screens.
-
-Account credentials are in PREVIEW_ACCESS.local.md in this folder. That file is ignored by version control. Maya is the main attendee; Nisha is the main organizer; Rohan is a second organizer; Aditi is a team member; Vikram awaits organizer verification. Existing app administrator credentials were retained. All preview emails use the reserved .test domain. No messages were sent or real money moved.
-
-To safely rerun the seed:
-
-```powershell
-python seed_preview.py
-```
-
-It acquires the application lock and creates all rows in one transaction, using an audit marker for idempotency. An existing marker causes a no-op: it does not reset passwords, replenish tickets, change dates or restore modified previews. Existing non-preview records are preserved. Dates are relative to the first seed run. Pending bookings and offers expire normally, and events eventually become past events. A worker or browsing can advance those states; this is expected behavior.
-
-To perform read-only checks of populated screen data:
-
-```powershell
-python verify_preview.py
-```
-
-The seeding work also corrected Oracle-native JSON decoding and removed DISTINCT-on-CLOB from the organizer list query. Restart any older Flask/worker process to load those fixes. No Flutter rebuild is needed. Sample rows make screens available to preview; they do not mean all later phases are complete.
-
-## Event covers and confirmation interface
-
-Category cover photos are bundled in backend/media/events and served locally at /media/events/. Event-specific Image URL values take precedence; otherwise a cover is selected by category. Discover, saved events, organizer event lists and event details display covers. Image failures show a Material event icon. Photo sources and license reference are recorded in media/events/SOURCES.md.
-
-After policy acceptance, checkout accepts UPI or debit/credit card and opens the booking confirmation directly. Payment details are validated in the browser. The API receives the payment method and uses the local confirmation flow without a payment gateway.
-
-The rebuilt app was verified at http://127.0.0.1:5002/ because port 5001 was still returning an older server instance. Run the updated backend with --port 5002 to use that preview address. Existing user/account data is shared because both point to the same Oracle schema.
+- `python seed_preview.py` writes a local preview dataset and creates `PREVIEW_ACCESS.local.md` when creating preview accounts. A completed seed is tracked by an audit marker. Repeating it leaves existing preview dates, credentials, and inventory in place.
+- `python verify_preview.py` checks the data available for populated screens.
+- `python verify_integration.py` exercises workflows against the configured Oracle database and rolls back temporary changes. It needs an open published event with an active paid ticket tier to copy. The check briefly holds the application lock, and consumed sequence values can leave gaps.
